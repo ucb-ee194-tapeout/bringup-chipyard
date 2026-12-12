@@ -13,11 +13,24 @@ follow the "TL pinout" tab of the FA26 SophiaLake pin spreadsheet.
 | `SophiaLakeFA26Link10MHzConfig` | FA26 chip link at 10 MHz (divided from the 50 MHz reference) |
 | `SophiaLakeFA26PulldownConfig` | 50 MHz link + internal pull-downs on B22/J17 |
 | `SophiaLakeFA26Link10MHzPulldownConfig` | 10 MHz link + internal pull-downs on B22/J17 |
+| `SophiaLakeRadianceLink175Config` | Radiance chip link at 175 MHz with its own PHY (`PuffinLink.scala`) |
 | `SophiaLakeClockProgConfig` | Clock-chip I2C programmer, 50 MHz controller clock |
 | `SophiaLakeClockProg10MHzConfig` | Clock-chip I2C programmer, 10 MHz controller clock |
 
-The link frequency must divide 50 MHz evenly (50, 25, 10, 5, ...). Going
-above 50 MHz would need an MMCM/PLL.
+The link frequency must divide 50 MHz evenly (50, 25, 10, 5, ...), except in
+`SophiaLakeRadianceLink175Config`, which makes its link clock with an MMCM.
+
+## Radiance at 175 MHz
+
+`SophiaLakeRadianceLink175Config` replaces the generic link pins with a PHY in
+`PuffinLink.scala`: IOB flops on every FPGA output, a forwarded clock with
+fine phase shift (17.01 ps steps), and a per-lane input delay and sample edge
+on every chip output. Its settings registers are at `0x2_0000_0000` (offsets
+in the `PuffinLink.scala` header) and can be read and written over UART-TSI.
+The power-on settings (phase 46, rising edge, no input delay) are the center
+of the window measured with a Radiance die on Puffin (phases -7 to 100 pass),
+so the link needs no host setup. A different die or card needs its own phase
+sweep, and its power-on phase set in `PuffinLinkRegsParams(phaseSteps)`.
 
 ## Building
 

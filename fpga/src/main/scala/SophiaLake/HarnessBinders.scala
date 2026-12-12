@@ -66,6 +66,28 @@ object SophiaLakePins {
     * when the FPGA isn't driving them; hold the chip in reset until the FPGA is programmed. */
   val fa26Pulldowns = Set(fa26ChipLink.outValid, fa26ChipLink.inReady)
 
+  /** Radiance (FA26 family), from the Radiance SODIMM card schematic
+    * (10/30/2026). The Radiance die exchanges TL_IN_DATn and TL_OUT_DATn on every
+    * even n relative to fa26ChipLink; odd bits, valid, ready and the clock are
+    * the same. The Puffin card wires a Radiance die the same way as the
+    * Radiance card. Used by SophiaLakeRadianceLink175Config (PuffinLink.scala):
+    * with the generic link pins above, a Radiance die on Puffin reads bad data
+    * at 50 MHz (unregistered outputs and forwarded clock, 3-21 ns lane spread). */
+  val radianceChipLink = DecoupledSerialTLPins(
+    clock    = "B20",
+    outValid = "B22", outReady = "L18",
+    outPhit  = Seq(
+      "C22", "L19", "E22", "K18", "E19", "L20", "F19", "M20",
+      "G20", "H22", "G21", "J21", "H20", "J22", "C19", "H19",
+      "D21", "C14", "N22", "C15", "K21", "M18", "D16", "M22",
+      "M21", "D17", "L21", "K22", "C17", "B16", "F18", "C18"),
+    inValid  = "B17", inReady  = "J17",
+    inPhit   = Seq(
+      "B15", "K17", "G18", "G15", "F16", "H15", "G17", "H14",
+      "F14", "J15", "G16", "N20", "K16", "L15", "L16", "N18",
+      "M15", "A13", "A14", "N19", "C13", "L14", "J14", "K13",
+      "D14", "M16", "G13", "A16", "B13", "H13", "A15", "E13"))
+
   val dsp25ChipLink = DecoupledSerialTLPins(
     clock    = "A21",
     outValid = "B20", outReady = "E16",
