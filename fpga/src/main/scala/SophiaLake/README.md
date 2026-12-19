@@ -32,6 +32,24 @@ of the window measured with a Radiance die on Puffin (phases -7 to 100 pass),
 so the link needs no host setup. A different die or card needs its own phase
 sweep, and its power-on phase set in `PuffinLinkRegsParams(phaseSteps)`.
 
+### Phase sweep
+
+`fpga/scripts/sophialake/link_sweep.py` (needs `pyserial`) finds the phase
+window and a receive sample point. Each trial resets the chip and the FPGA
+system, then the chip reads FPGA DDR over JTAG (system bus access). Start an
+openocd server for the chip's JTAG first, then:
+
+```bash
+python3 fpga/scripts/sophialake/link_sweep.py --port /dev/ttyUSB1 --ocd localhost:6666 \
+    --reset-tcl srst-haltreq
+```
+
+The script leaves the chosen settings in the PHY and writes them to
+`link_sweep.json`. Reprogramming the FPGA clears them: write them again with
+`--apply link_sweep.json`, or set the reported phase in
+`PuffinLinkRegsParams(phaseSteps)` and rebuild. A failing phase can take a
+few seconds per trial, so a full sweep at 175 MHz takes about 10 minutes.
+
 ## Building
 
 From `fpga/`:
