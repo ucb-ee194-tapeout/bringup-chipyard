@@ -14,11 +14,12 @@ follow the "TL pinout" tab of the FA26 SophiaLake pin spreadsheet.
 | `SophiaLakeFA26PulldownConfig` | 50 MHz link + internal pull-downs on B22/J17 |
 | `SophiaLakeFA26Link10MHzPulldownConfig` | 10 MHz link + internal pull-downs on B22/J17 |
 | `SophiaLakeRadianceLink175Config` | Radiance chip link at 175 MHz with its own PHY (`PuffinLink.scala`) |
+| `SophiaLakePenguin26Link175Config` | Penguin26 (Atlas) chip link at 175 MHz, same PHY, FA26 pin map (not yet run on a board) |
 | `SophiaLakeClockProgConfig` | Clock-chip I2C programmer, 50 MHz controller clock |
 | `SophiaLakeClockProg10MHzConfig` | Clock-chip I2C programmer, 10 MHz controller clock |
 
 The link frequency must divide 50 MHz evenly (50, 25, 10, 5, ...), except in
-`SophiaLakeRadianceLink175Config`, which makes its link clock with an MMCM.
+`SophiaLakeRadianceLink175Config` and `SophiaLakePenguin26Link175Config`, which make their link clock with an MMCM.
 
 ## Radiance at 175 MHz
 
@@ -31,6 +32,10 @@ The power-on settings (phase 46, rising edge, no input delay) are the center
 of the window measured with a Radiance die on Puffin (phases -7 to 100 pass),
 so the link needs no host setup. A different die or card needs its own phase
 sweep, and its power-on phase set in `PuffinLinkRegsParams(phaseSteps)`.
+
+`SophiaLakePenguin26Link175Config` is the same PHY for a penguin26 (Atlas) die,
+which uses the FA26 pin map (`SophiaLakePins.fa26ChipLink`). Its power-on phase
+is Radiance's 46 until a sweep on penguin26 gives its own window.
 
 ### Phase sweep
 

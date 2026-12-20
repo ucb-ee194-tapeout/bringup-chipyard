@@ -636,3 +636,19 @@ class SophiaLakeRadianceLink175Config extends Config(
   new WithSerialTL(Seq(PuffinLink.serialTL(175))) ++
   new WithPuffinLinkClockInstantiator ++
   new SophiaLakeConfig(freqMHz = 50))
+
+/** Penguin26 (the Atlas die) on the Puffin card with the same 175 MHz PHY as
+  * SophiaLakeRadianceLink175Config. Only the pin map differs: the Atlas die uses
+  * the FA26 link pins, not the Radiance map with its even bits swapped. Not yet
+  * run on a board: the power-on phase is Radiance's window center until a sweep
+  * on penguin26 gives its own. */
+class SophiaLakePenguin26Link175Config extends Config(
+  new WithPuffinLinkSoftReset ++
+  new WithPuffinLinkRegsHarness ++
+  new WithPuffinLinkPhy(clockMHz = 175, chipPins = SophiaLakePins.fa26ChipLink) ++
+  new WithPuffinLinkRegsPunchthrough ++
+  // TODO: replace with the center of penguin26's measured window.
+  new WithPuffinLinkRegs(PuffinLinkRegsParams(phaseSteps = 46)) ++
+  new WithSerialTL(Seq(PuffinLink.serialTL(175))) ++
+  new WithPuffinLinkClockInstantiator ++
+  new SophiaLakeConfig(freqMHz = 50))
