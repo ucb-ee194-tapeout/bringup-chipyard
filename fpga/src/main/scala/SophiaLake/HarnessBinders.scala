@@ -15,6 +15,7 @@ import chipyard._
 import chipyard.harness._
 import chipyard.iobinders._
 import testchipip.serdes._
+import testchipip.spi.{SPISubordinateIO}
 
 
 //==========================================================
@@ -358,6 +359,37 @@ class WithSophiaLakeUARTTSI extends HarnessBinder({
       ("T21", IOPin(harnessIO.rxd)),
       ("U21", IOPin(harnessIO.txd))
     ), "LVCMOS33")
+  }
+})
+
+class WithSophiaLakeFTDISPITSI extends HarnessBinder({
+  case (th: HasHarnessInstantiators, port: SPITSIPort, chipId: Int) => {
+    val ath = th.asInstanceOf[LazyRawModuleImp].wrapper.asInstanceOf[SophiaLakeHarness]
+    val harnessIO = IO(new SPISubordinateIO()).suggestName("spitsi")
+    harnessIO <> port.io.spi
+
+    ath.sdc.addClock("SPITTSI_SCK", IOPin(harnessIO.sck), 30)
+    ath.sdc.addGroup(clocks = Seq("SPITTSI_SCK"))
+    ath.xdc.clockDedicatedRouteFalse(IOPin(harnessIO.sck))
+    val packagePinsWithPackageIOs = Seq(
+      ("T21", IOPin(harnessIO.sck)),
+      ("U21", IOPin(harnessIO.mosi)),
+      ("V22", IOPin(harnessIO.miso)),
+      ("AB20", IOPin(harnessIO.csn))
+    )
+
+    packagePinsWithPackageIOs foreach { case (pin, io) => {
+      ath.xdc.addPackagePin(io, pin)
+      ath.xdc.addIOStandard(io, "LVCMOS33")
+      ath.xdc.addPullup(io)
+    } }
+
+    // ath.other_leds(8) := port.io.dropped
+    // ath.other_leds(9) := port.io.tsi2tl_state(0)
+    // ath.other_leds(10) := port.io.tsi2tl_state(1)
+    // ath.other_leds(11) := port.io.tsi2tl_state(2)
+    // ath.other_leds(12) := port.io.tsi2tl_state(3)
+
   }
 })
 
