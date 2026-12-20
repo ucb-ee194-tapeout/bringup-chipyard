@@ -652,3 +652,10 @@ class SophiaLakePenguin26Link175Config extends Config(
   new WithSerialTL(Seq(PuffinLink.serialTL(175))) ++
   new WithPuffinLinkClockInstantiator ++
   new SophiaLakeConfig(freqMHz = 50))
+
+/** SophiaLakePenguin26Link175Config with TSI over the FTDI in SPI mode instead of UART. */
+class SophiaLakePenguin26Link175SPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26Link175Config)
