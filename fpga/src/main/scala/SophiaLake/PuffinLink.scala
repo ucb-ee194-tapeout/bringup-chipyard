@@ -367,13 +367,16 @@ class WithPuffinLinkClockInstantiator extends Config((site, here, up) => {
 /** The registered link PHY. `chipPins`: the FPGA pins of the link (default
   * Radiance; an Atlas die uses SophiaLakePins.fa26ChipLink). `readyBudgetNs`: the
   * time allowed from the chip's out.ready at the pin to the IOB flops; the rest
-  * of the link period is the input delay constraint. */
+  * of the link period is the input delay constraint. `chipIgnoresReady`: take
+  * every chip beat, for a board whose in.ready does not reach the chip; rxDepth must
+  * then cover the longest chip burst. */
 class WithPuffinLinkPhy(
   clockMHz: Double = 175,
   chipPins: DecoupledSerialTLPins = SophiaLakePins.radianceChipLink,
   readyBudgetNs: Double = 2.5,
   rxDepth: Int = 16,
-  ioStandard: String = "LVCMOS18"
+  ioStandard: String = "LVCMOS18",
+  chipIgnoresReady: Boolean = false
 ) extends HarnessBinder({
   case (th: HasHarnessInstantiators, port: SerialTLPort, chipId: Int) => {
     import PuffinLink._
@@ -522,7 +525,7 @@ class WithPuffinLinkPhy(
           val readyHist = Wire(Vec(8, Bool()))
           readyHist(0) := rdyL
           (1 until 8).foreach(k => readyHist(k) := RegNext(readyHist(k - 1), false.B))
-          val fire = beatValid && readyHist(tap.rxLat)
+          val fire = if (chipIgnoresReady) beatValid else beatValid && readyHist(tap.rxLat)
           rxq.io.enq.valid := fire
           rxq.io.enq.bits.phit := VecInit(rx.take(nData)).asUInt
           val overflow = RegInit(false.B)
@@ -659,3 +662,24 @@ class SophiaLakePenguin26Link175SPIConfig extends Config(
   new testchipip.tsi.WithSPITSIClient ++
   new WithNoUARTTSI ++
   new SophiaLakePenguin26Link175Config)
+
+/** SophiaLakePenguin26Link175Config for the A2 Puffin card, whose J17 in.ready
+  * does not reach the chip, with a receive queue that takes every chip beat and the
+  * power-on phase measured on that card. */
+class SophiaLakePenguin26Link175DeepRxConfig extends Config(
+  new WithPuffinLinkSoftReset ++
+  new WithPuffinLinkRegsHarness ++
+  new WithPuffinLinkPhy(clockMHz = 175, chipPins = SophiaLakePins.fa26ChipLink, rxDepth = 256,
+    chipIgnoresReady = true) ++
+  new WithPuffinLinkRegsPunchthrough ++
+  new WithPuffinLinkRegs(PuffinLinkRegsParams(phaseSteps = -194)) ++
+  new WithSerialTL(Seq(PuffinLink.serialTL(175))) ++
+  new WithPuffinLinkClockInstantiator ++
+  new SophiaLakeConfig(freqMHz = 50))
+
+/** SophiaLakePenguin26Link175DeepRxConfig with TSI over the FTDI in SPI mode instead of UART. */
+class SophiaLakePenguin26Link175DeepRxSPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26Link175DeepRxConfig)

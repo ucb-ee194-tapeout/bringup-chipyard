@@ -16,6 +16,8 @@ follow the "TL pinout" tab of the FA26 SophiaLake pin spreadsheet.
 | `SophiaLakeRadianceLink175Config` | Radiance chip link at 175 MHz with its own PHY (`PuffinLink.scala`) |
 | `SophiaLakePenguin26Link175Config` | Penguin26 (Atlas) chip link at 175 MHz, same PHY, FA26 pin map (not yet run on a board) |
 | `SophiaLakePenguin26Link175SPIConfig` | `SophiaLakePenguin26Link175Config` with TSI over FTDI channel B in SPI mode instead of UART, for the [pyuartsi](https://github.com/reed-nicolas/pyuartsi/tree/penguin26-spi-tsi) client with `--spi --spi_url ftdi://ftdi:2232:<serial>/2 --spi_freq 30000000`; to use UART-TSI again afterward, replug the FTDI USB |
+| `SophiaLakePenguin26Link175DeepRxConfig` | `SophiaLakePenguin26Link175Config` for the A2 Puffin card, whose J17 in.ready does not reach the chip: takes every chip beat into a 256-entry queue, sets linkStat bit 19 if one is lost, and powers on at that card's measured phase, -194 |
+| `SophiaLakePenguin26Link175DeepRxSPIConfig` | `SophiaLakePenguin26Link175DeepRxConfig` with SPI TSI as above |
 | `SophiaLakeClockProgConfig` | Clock-chip I2C programmer, 50 MHz controller clock |
 | `SophiaLakeClockProg10MHzConfig` | Clock-chip I2C programmer, 10 MHz controller clock |
 
