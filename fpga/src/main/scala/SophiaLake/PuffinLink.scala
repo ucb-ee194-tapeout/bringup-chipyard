@@ -76,20 +76,26 @@ object PuffinLink {
     * reference near 200 MHz on CLKOUT1. The VCO is the highest one in
     * 600..1200 MHz that divides to both (175 MHz from 50 MHz: VCO 1050 MHz,
     * reference 210 MHz, phase step 17.0 ps). */
-  case class MmcmPlan(refMHz: Double, clockMHz: Double) {
+  case class MmcmPlan(refMHz: Double, clockMHz: Double, vcoMaxMHz: Double = 1200,
+                      idelayRefsMHz: Seq[Double] = Seq(200.0)) {
+    // vcoMaxMHz: 1200 is the -1 limit; DS181 Table 37 gives 1440 for -2 and 1600 for -3.
+    // idelayRefsMHz: IDELAYCTRL reference targets (+/-10 MHz); DS181 Table 25 allows 200 and 300
+    // (and 400 on -2/-3). The defaults keep the original plan for existing configs.
     private val options = for {
       m8 <- 16 to 512
       mult = m8 / 8.0
       vco = refMHz * mult
-      if vco >= 600 && vco <= 1200
+      if vco >= 600 && vco <= vcoMaxMHz
       div = vco / clockMHz
       if math.abs(div - math.round(div)) < 1e-9 && div >= 2 && div <= 128
-      refDiv = math.round(vco / 200.0).toInt
-      if refDiv >= 1 && math.abs(vco / refDiv - 200.0) <= 10.0
-    } yield (mult, vco, math.round(div).toInt, refDiv)
+      target <- idelayRefsMHz
+      refDiv = math.round(vco / target).toInt
+      if refDiv >= 1 && math.abs(vco / refDiv - target) <= 10.0
+    } yield (mult, vco, math.round(div).toInt, refDiv, target)
     require(options.nonEmpty, s"no MMCM setting for a $clockMHz MHz link from $refMHz MHz")
-    val (mult, vcoMHz, linkDivide, refDivide) =
-      options.minBy { case (_, vco, _, refDiv) => (math.abs(vco / refDiv - 200.0), -vco) }
+    val (mult, vcoMHz, linkDivide, refDivide, _) =
+      options.minBy { case (_, vco, _, refDiv, target) =>
+        (math.abs(vco / refDiv - target) / target, target != 200.0, -vco) }
     val refOutMHz: Double = vcoMHz / refDivide
     val stepPs: Double = 1e6 / vcoMHz / 56
   }
@@ -373,13 +379,15 @@ class WithPuffinLinkPhy(
   chipPins: DecoupledSerialTLPins = SophiaLakePins.radianceChipLink,
   readyBudgetNs: Double = 2.5,
   rxDepth: Int = 16,
-  ioStandard: String = "LVCMOS18"
+  ioStandard: String = "LVCMOS18",
+  vcoMaxMHz: Double = 1200,
+  idelayRefsMHz: Seq[Double] = Seq(200.0)
 ) extends HarnessBinder({
   case (th: HasHarnessInstantiators, port: SerialTLPort, chipId: Int) => {
     import PuffinLink._
     val ath  = SophiaLakePins.harness(th)
     val tap  = PuffinLinkTap(th, chipId)
-    val plan = MmcmPlan(th.referenceClockFreqMHz, clockMHz)
+    val plan = MmcmPlan(th.referenceClockFreqMHz, clockMHz, vcoMaxMHz, idelayRefsMHz)
     require(clockMHz != th.referenceClockFreqMHz, "the link clock must differ from the reference")
     require(rxDepth >= 12)
     port.io match {
@@ -659,3 +667,59 @@ class SophiaLakePenguin26Link175SPIConfig extends Config(
   new testchipip.tsi.WithSPITSIClient ++
   new WithNoUARTTSI ++
   new SophiaLakePenguin26Link175Config)
+
+/** Penguin26 on the Puffin card with the 175 MHz PHY's design at another link clock, UART-TSI (as
+  * link_sweep.py needs). `linkMHz` must be reachable by MmcmPlan from the 50 MHz reference with a
+  * ~200 MHz IDELAYCTRL reference (200 MHz: VCO 1200). The power-on PHY settings are phaseSteps
+  * here and rx_lat 2, which do not work on penguin26: apply the settings below after programming. */
+class SophiaLakePenguin26LinkConfig(linkMHz: Int, phaseSteps: Int = 0, vcoMaxMHz: Double = 1200,
+    idelayRefsMHz: Seq[Double] = Seq(200.0)) extends Config(
+  new WithPuffinLinkSoftReset ++
+  new WithPuffinLinkRegsHarness ++
+  new WithPuffinLinkPhy(clockMHz = linkMHz, chipPins = SophiaLakePins.fa26ChipLink,
+    vcoMaxMHz = vcoMaxMHz, idelayRefsMHz = idelayRefsMHz) ++
+  new WithPuffinLinkRegsPunchthrough ++
+  new WithPuffinLinkRegs(PuffinLinkRegsParams(phaseSteps = phaseSteps)) ++
+  new WithSerialTL(Seq(PuffinLink.serialTL(linkMHz))) ++
+  new WithPuffinLinkClockInstantiator ++
+  new SophiaLakeConfig(freqMHz = 50))
+
+/** Penguin26 serial-TL at 200 MHz. Verified on silicon (2026-12-22, SophiaLake C1 + Puffin): a
+  * link_sweep.py phase sweep plus a 120 s bulk write/read soak of 16 MiB of FPGA DDR from the chip
+  * (about 5 GB each way, 0 errors).
+  *
+  * The chip core must run at 200 MHz or 500 MHz. The PHY settings differ between the two, and the
+  * bitstream does not power up with either, so apply them after programming the FPGA
+  * (`link_sweep.py --apply <json>` with {"settings": {...}}, or the PHY registers at 0x2_0000_0000):
+  *
+  *   chip VCORE 0.85 V, core clock 200 MHz:
+  *     {"phase": 153, "rx_edge": 0, "rx_tap": 16, "clk_inv": 0, "rx_lat": 4}   (rx rise n, tap 16)
+  *
+  *   chip VCORE 1.0 V, core clock 500 MHz:
+  *     {"phase": 149, "rx_edge": 1, "rx_tap": 0, "clk_inv": 0, "rx_lat": 4}    (rx fall n, tap 0)
+  *
+  * rx_lat must be 4: 3 and 5 hang under bulk traffic at the 200 MHz core point (at 500 MHz, 3 also
+  * passes; 5 hangs). link_sweep.py only does single SBA reads, which never make the FPGA refuse a
+  * chip word, so it passes at any rx_lat and cannot find this. Check a new setting with bulk
+  * traffic. (175 MHz needs rx_lat 3.) With the core at 500 MHz, run link_sweep.py with
+  * --reset-tcl reset-halt: srst-haltreq leaves openocd's hart state unknown there.
+  * 250 MHz has a 2-point phase window and 300 MHz does not meet FPGA timing. See
+  * SophiaLakePenguin26Link225Config for the highest link clock verified so far. */
+class SophiaLakePenguin26Link200Config extends SophiaLakePenguin26LinkConfig(200)
+
+/** Penguin26 serial-TL at 225 MHz: the highest link clock verified so far (2026-12-23, SophiaLake
+  * C1 + Puffin, chip VCORE 1.0 V / core clock 500 MHz). Passed a link_sweep.py phase sweep (34 of
+  * 56 points, 2.7 of 4.44 ns) and a 120 s bulk write/read soak of 16 MiB of FPGA DDR from the chip
+  * (about 5 GB each way, 0 errors).
+  *
+  * 225 MHz is not reachable with a ~200 MHz IDELAYCTRL reference, so it uses the 300 MHz one
+  * (DS181 Table 25 allows 200/300 MHz, and 400 MHz on -2/-3): VCO 900 MHz, link /4, reference /3.
+  * IDELAY taps are then 52.08 ps (1/(64 x 300 MHz)), so run link_sweep.py with --tap-ps 52.083.
+  *
+  * PHY settings to apply after programming, chip at 1.0 V / 500 MHz:
+  *   {"phase": 97, "rx_edge": 0, "rx_tap": 20, "clk_inv": 0, "rx_lat": 4}   (rx rise n, tap 20)
+  * rx_lat 5 also passes, 3 hangs under bulk traffic. 230 MHz has a 60% single-read phase window but
+  * hangs under bulk traffic at every phase and rx_lat tried, so the limit lies between 225 and 230. */
+class SophiaLakePenguin26Link225Config extends SophiaLakePenguin26LinkConfig(225,
+  vcoMaxMHz = 1440, idelayRefsMHz = Seq(200.0, 300.0))
+

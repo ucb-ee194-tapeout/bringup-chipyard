@@ -502,6 +502,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--clk-inv", type=int, choices=(0, 1), help="clk_inv to use (default: keep)")
     ap.add_argument("--apply", type=Path, metavar="JSON",
                     help="write the settings of an earlier result file to the PHY, then exit")
+    ap.add_argument("--tap-ps", type=float, default=None,
+                    help="IDELAY tap in ps (default 78.125 for a 200 MHz IDELAYCTRL reference; 52.083 at 300 MHz)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", type=Path, default=Path("link_sweep.json"), help="result file")
     return ap.parse_args()
@@ -509,6 +511,9 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.tap_ps:
+        global TAP_PS
+        TAP_PS = args.tap_ps
     host, _, port = args.ocd.rpartition(":")
     try:
         tsi = Tsi(args.port, args.baud)
