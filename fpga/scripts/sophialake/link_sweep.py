@@ -17,18 +17,19 @@ openocd riscv command timeout to 2 s and leaves it so. If it stops on an error (
 UART-TSI with no answer), it puts back the PHY settings it started with.
 
 Steps:
-  phase   every --phase-step steps over one link period, with the receive edges at tap 0
+  phase   every --phase-step steps over one link period, trying each receive edge
   rx      receive edge and delay tap at the chosen phase (same setting on every lane)
   verify  the chosen settings, --verify trials; then the settings stay in the PHY
 
 The PHY keeps its settings over a soft reset and loses them when the FPGA is reprogrammed. To
-make a setting the power-on value, set PuffinLinkRegsParams(phaseSteps) and rebuild.
+make the settings the power-on values, set PuffinLinkRegsParams and rebuild.
 
 Limits:
   - Chip->FPGA data lanes are not checked: a chip write lands in the chip's L2 first. Errors on
     the chip->FPGA header and address lanes show as wrong data or a hang.
   - rx_lat is not swept: it matters only when the FPGA refuses a chip word, which SBA reads do
-    not cause. 125 MHz needs rx_lat 3 (power-on value 2); set it with --rx-lat.
+    not cause. Set it with --rx-lat (3 for the Penguin26 configs), and check it with bulk chip
+    writes to FPGA DDR.
 
 Needs pyserial. Example:
   link_sweep.py --port /dev/ttyUSB1 --ocd localhost:6666 --reset-tcl srst-haltreq
@@ -388,7 +389,7 @@ def widest_run_center(passing: list[bool]) -> int | None:
 
 
 def phase_sweep(bench: Bench, base: Settings, step: int) -> list[Trial]:
-    """One trial per phase; a phase passes if any receive edge at tap 0 passes. The receive eye
+    """One trial per phase; a phase passes if any receive edge at the starting tap passes. The receive eye
     moves with the phase (the chip launches on the forwarded clock), so the edge that passes
     changes along the sweep. The last passing edge is tried first."""
     tm = bench.tm
@@ -396,7 +397,7 @@ def phase_sweep(bench: Bench, base: Settings, step: int) -> list[Trial]:
     out, edge = [], base.rx_edge
     for p in range(-(tm.steps // 2) + 1, tm.steps // 2 + 1, step):
         for e in (edge,) + tuple(x for x in EDGES if x != edge):
-            trial = bench.run(replace(base, phase=p, rx_edge=e, rx_tap=0))
+            trial = bench.run(replace(base, phase=p, rx_edge=e))
             if trial.passed:
                 edge = e
                 break
@@ -463,8 +464,10 @@ def sweep(bench: Bench, args: argparse.Namespace) -> dict:
     checks = [bench.run(chosen) for _ in range(args.verify)]
     result["settings"] = asdict(chosen)
     result["passed"] = all(t.passed for t in checks)
-    print(f"{'PASS' if result['passed'] else 'FAIL'}: settings stay in the PHY until the FPGA is "
-          f"reprogrammed. Power-on value: PuffinLinkRegsParams(phaseSteps = {chosen.phase})")
+    print(f"{'PASS' if result['passed'] else 'FAIL'}: settings stay in the PHY until the FPGA is reprogrammed.")
+    if result["passed"] and not chosen.clk_inv:
+        print(f"Power-on values: PuffinLinkRegsParams(phaseSteps = {chosen.phase}, rxEdge = {chosen.rx_edge}, "
+              f"rxTap = {chosen.rx_tap}, rxLat = {chosen.rx_lat})")
     return result
 
 

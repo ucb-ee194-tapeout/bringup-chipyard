@@ -35,8 +35,8 @@ import chipyard.harness._
 //   - Every FPGA-driven lane (out.bits, out.valid, in.ready) leaves from an
 //     IOB flop. The chip's out.ready goes from the pad through one LUT to these
 //     flops (full rate), so the loop forwarded clock -> chip -> out.ready ->
-//     FPGA must fit in one link period. The host finds the forwarded-clock
-//     phase where it does.
+//     FPGA must fit in two link periods, or the link breaks when the chip
+//     stalls it. An earlier forwarded-clock phase leaves more room.
 //   - Every chip-driven lane (in.bits, in.valid) goes through an IDELAYE2
 //     (32 taps of 78 ps) and an IDDR; per lane, the host picks rising edge n,
 //     falling edge n or falling edge n - 1.
@@ -46,8 +46,8 @@ import chipyard.harness._
 // Settings registers on the periphery bus (base 0x2_0000_0000, 4 KiB), the
 // same offsets as the wire probe of the bringup tools (fpga-flow/stl-dramtest):
 //   0x000 id (ro, 0x57505242)  0x0C8 clkInv  0x0CC linkStat (ro)
-//   0x0D0 psTarget (signed 16 bit, MMCM fine-shift steps; reset value from
-//         PuffinLinkRegsParams.phaseSteps)  0x0D4 rxLat
+//   0x0D0 psTarget (signed 16 bit, MMCM fine-shift steps)  0x0D4 rxLat
+//         The reset values of the settings come from PuffinLinkRegsParams.
 //   0x0D8 soft reset (write 0x5EED)
 //   0x0E4 linkInfo (ro): bits 15:0 link clock in 0.1 MHz, 31:16 VCO in MHz
 //   0x500 + 4 * lane, lane 0..33 (in.bits, in.valid, out.ready): bits 4:0
@@ -57,7 +57,8 @@ import chipyard.harness._
 //   progress, 18 IDELAYCTRL ready, 19 receive overflow (sticky until a soft
 //   reset), 31 this PHY is present.
 // A soft reset resets the FPGA system (buses, serdesser, link datapath) and
-// keeps the settings, the DDR controller and the link MMCM.
+// keeps the settings, the DDR controller and the link MMCM. Hold the chip in
+// reset across it: both ends must start together.
 //==========================================================
 
 object PuffinLink {
@@ -180,9 +181,12 @@ class PuffinLinkSignals(val directed: Boolean) extends Record {
 }
 
 /** `phaseSteps`: the forwarded-clock phase after power-on (psTarget reset value,
-  * MMCM fine-shift steps), so that the link works without host calibration. */
-case class PuffinLinkRegsParams(base: BigInt = BigInt("200000000", 16), phaseSteps: Int = 0) {
+  * MMCM fine-shift steps); `rxEdge`, `rxTap`, `rxLat`: the receive settings after
+  * power-on, the same on every lane. With them the link needs no host calibration. */
+case class PuffinLinkRegsParams(base: BigInt = BigInt("200000000", 16), phaseSteps: Int = 0,
+    rxEdge: Int = 0, rxTap: Int = 0, rxLat: Int = 2) {
   require(phaseSteps >= -32768 && phaseSteps < 32768)
+  require(rxEdge >= 0 && rxEdge < 3 && rxTap >= 0 && rxTap < 32 && rxLat >= 0 && rxLat < 8)
 }
 case object PuffinLinkRegsKey extends Field[Option[PuffinLinkRegsParams]](None)
 
@@ -200,8 +204,8 @@ class PuffinLinkRegs(params: PuffinLinkRegsParams, beatBytes: Int)(implicit p: P
     val hardRst  = ResetCatchAndSync(clock, io.hardReset.asBool)
     val clkInv   = withReset(hardRst) { RegInit(false.B) }
     val psTarget = withReset(hardRst) { RegInit((params.phaseSteps & 0xffff).U(16.W)) }
-    val rxLat    = withReset(hardRst) { RegInit(2.U(3.W)) }
-    val rxCfg    = withReset(hardRst) { Seq.fill(nRx)(RegInit(0.U(rxCfgBits.W))) }
+    val rxLat    = withReset(hardRst) { RegInit(params.rxLat.U(3.W)) }
+    val rxCfg    = withReset(hardRst) { Seq.fill(nRx)(RegInit((params.rxEdge << 5 | params.rxTap).U(rxCfgBits.W))) }
     val softReq  = RegInit(false.B)
     io.clkInv   := clkInv
     io.psTarget := psTarget
@@ -637,25 +641,46 @@ class SophiaLakeRadianceLink175Config extends Config(
   new WithPuffinLinkClockInstantiator ++
   new SophiaLakeConfig(freqMHz = 50))
 
-/** Penguin26 (the Atlas die) on the Puffin card with the same 175 MHz PHY as
-  * SophiaLakeRadianceLink175Config. Only the pin map differs: the Atlas die uses
-  * the FA26 link pins, not the Radiance map with its even bits swapped. Not yet
-  * run on a board: the power-on phase is Radiance's window center until a sweep
-  * on penguin26 gives its own. */
-class SophiaLakePenguin26Link175Config extends Config(
+/** Penguin26 (the Atlas die) on the Puffin card, with the PHY of
+  * SophiaLakeRadianceLink175Config at `linkMHz` and the FPGA buses at `busMHz`.
+  * The Atlas die uses the FA26 link pins, not the Radiance map with its even
+  * bits swapped. `regs` holds the power-on PHY settings, measured on one
+  * SophiaLake and Puffin card with the chip at 1.0 V. */
+class SophiaLakePenguin26LinkConfig(linkMHz: Int, busMHz: Int, regs: PuffinLinkRegsParams) extends Config(
   new WithPuffinLinkSoftReset ++
   new WithPuffinLinkRegsHarness ++
-  new WithPuffinLinkPhy(clockMHz = 175, chipPins = SophiaLakePins.fa26ChipLink) ++
+  new WithPuffinLinkPhy(clockMHz = linkMHz, chipPins = SophiaLakePins.fa26ChipLink) ++
   new WithPuffinLinkRegsPunchthrough ++
-  // TODO: replace with the center of penguin26's measured window.
-  new WithPuffinLinkRegs(PuffinLinkRegsParams(phaseSteps = 46)) ++
-  new WithSerialTL(Seq(PuffinLink.serialTL(175))) ++
+  new WithPuffinLinkRegs(regs) ++
+  new WithSerialTL(Seq(PuffinLink.serialTL(linkMHz))) ++
   new WithPuffinLinkClockInstantiator ++
-  new SophiaLakeConfig(freqMHz = 50))
+  new SophiaLakeConfig(freqMHz = busMHz))
 
-/** SophiaLakePenguin26Link175Config with TSI over the FTDI in SPI mode instead of UART. */
-class SophiaLakePenguin26Link175SPIConfig extends Config(
+/** TSI over the FTDI in SPI mode instead of UART. */
+class WithSophiaLakeSPITSI extends Config(
   new WithSophiaLakeFTDISPITSI ++
   new testchipip.tsi.WithSPITSIClient ++
-  new WithNoUARTTSI ++
+  new WithNoUARTTSI)
+
+/** Penguin26 at 150 MHz with 100 MHz FPGA buses. The fastest of these for chip
+  * accesses to FPGA DDR, which the buses limit and not the link. */
+class SophiaLakePenguin26Link150Config extends SophiaLakePenguin26LinkConfig(linkMHz = 150, busMHz = 100,
+  PuffinLinkRegsParams(phaseSteps = 125, rxTap = 20, rxLat = 3))
+class SophiaLakePenguin26Link150SPIConfig extends Config(
+  new WithSophiaLakeSPITSI ++
+  new SophiaLakePenguin26Link150Config)
+
+/** Penguin26 at 175 MHz. */
+class SophiaLakePenguin26Link175Config extends SophiaLakePenguin26LinkConfig(linkMHz = 175, busMHz = 50,
+  PuffinLinkRegsParams(phaseSteps = 100, rxLat = 3))
+class SophiaLakePenguin26Link175SPIConfig extends Config(
+  new WithSophiaLakeSPITSI ++
   new SophiaLakePenguin26Link175Config)
+
+/** Penguin26 at 200 MHz. Passes with the chip core at 100 and 500 MHz, hangs at
+  * 50 MHz, and does not start at 25 MHz. */
+class SophiaLakePenguin26Link200Config extends SophiaLakePenguin26LinkConfig(linkMHz = 200, busMHz = 50,
+  PuffinLinkRegsParams(phaseSteps = 149, rxEdge = 1, rxLat = 3))
+class SophiaLakePenguin26Link200SPIConfig extends Config(
+  new WithSophiaLakeSPITSI ++
+  new SophiaLakePenguin26Link200Config)

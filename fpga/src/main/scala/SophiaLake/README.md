@@ -14,36 +14,39 @@ follow the "TL pinout" tab of the FA26 SophiaLake pin spreadsheet.
 | `SophiaLakeFA26PulldownConfig` | 50 MHz link + internal pull-downs on B22/J17 |
 | `SophiaLakeFA26Link10MHzPulldownConfig` | 10 MHz link + internal pull-downs on B22/J17 |
 | `SophiaLakeRadianceLink175Config` | Radiance chip link at 175 MHz with its own PHY (`PuffinLink.scala`) |
-| `SophiaLakePenguin26Link175Config` | Penguin26 (Atlas) chip link at 175 MHz, same PHY, FA26 pin map (not yet run on a board) |
-| `SophiaLakePenguin26Link175SPIConfig` | `SophiaLakePenguin26Link175Config` with TSI over FTDI channel B in SPI mode instead of UART, for the [pyuartsi](https://github.com/reed-nicolas/pyuartsi/tree/penguin26-spi-tsi) client with `--spi --spi_url ftdi://ftdi:2232:<serial>/2 --spi_freq 30000000`; to use UART-TSI again afterward, replug the FTDI USB |
+| `SophiaLakePenguin26Link150Config` | Penguin26 (Atlas) chip link at 150 MHz with 100 MHz FPGA buses, same PHY, FA26 pin map; the fastest for chip accesses to FPGA DDR |
+| `SophiaLakePenguin26Link175Config`, `SophiaLakePenguin26Link200Config` | Penguin26 chip link at 175 or 200 MHz with 50 MHz FPGA buses; 200 MHz passes with the chip core at 100 and 500 MHz, hangs at 50 MHz, and does not start at 25 MHz |
+| `SophiaLakePenguin26Link150SPIConfig`, `...Link175SPIConfig`, `...Link200SPIConfig` | The same with TSI over FTDI channel B in SPI mode instead of UART, for the [pyuartsi](https://github.com/reed-nicolas/pyuartsi/tree/penguin26-spi-tsi) client with `--spi --spi_url ftdi://ftdi:2232:<serial>/2 --spi_freq 30000000`; to use UART-TSI again afterward, replug the FTDI USB |
 | `SophiaLakeClockProgConfig` | Clock-chip I2C programmer, 50 MHz controller clock |
 | `SophiaLakeClockProg10MHzConfig` | Clock-chip I2C programmer, 10 MHz controller clock |
 
 The link frequency must divide 50 MHz evenly (50, 25, 10, 5, ...), except in
-`SophiaLakeRadianceLink175Config` and the `SophiaLakePenguin26Link175` configs, which make their link clock with an MMCM.
+`SophiaLakeRadianceLink175Config` and the `SophiaLakePenguin26Link` configs, which make their link clock with an MMCM.
 
-## Radiance at 175 MHz
+## Link PHY (Radiance and Penguin26)
 
 `SophiaLakeRadianceLink175Config` replaces the generic link pins with a PHY in
 `PuffinLink.scala`: IOB flops on every FPGA output, a forwarded clock with
 fine phase shift (17.01 ps steps), and a per-lane input delay and sample edge
 on every chip output. Its settings registers are at `0x2_0000_0000` (offsets
-in the `PuffinLink.scala` header) and can be read and written over UART-TSI.
+in the `PuffinLink.scala` header) and can be read and written over TSI.
 The power-on settings (phase 46, rising edge, no input delay) are the center
 of the window measured with a Radiance die on Puffin (phases -7 to 100 pass),
 so the link needs no host setup. A different die or card needs its own phase
-sweep, and its power-on phase set in `PuffinLinkRegsParams(phaseSteps)`.
+sweep, and its power-on settings set in `PuffinLinkRegsParams`.
 
-`SophiaLakePenguin26Link175Config` is the same PHY for a penguin26 (Atlas) die,
-which uses the FA26 pin map (`SophiaLakePins.fa26ChipLink`). Its power-on phase
-is Radiance's 46 until a sweep on penguin26 gives its own window.
+The `SophiaLakePenguin26Link` configs use the same PHY for a penguin26 (Atlas) die
+and power on with settings measured on one SophiaLake and Puffin card, with the
+chip at 1.0 V. Hold the chip in reset while programming the FPGA, since
+traffic from a running chip can leave TSI without a reply until the FPGA is
+programmed again. Hold it in reset across a soft reset too.
 
 ### Phase sweep
 
 `fpga/scripts/sophialake/link_sweep.py` (needs `pyserial`) finds the phase
-window and a receive sample point. Each trial resets the chip and the FPGA
-system, then the chip reads FPGA DDR over JTAG (system bus access). Start an
-openocd server for the chip's JTAG first, then:
+window and a receive sample point. It needs a UART-TSI build. Each trial resets
+the chip and the FPGA system, then the chip reads FPGA DDR over JTAG (system
+bus access). Start an openocd server for the chip's JTAG first, then:
 
 ```bash
 python3 fpga/scripts/sophialake/link_sweep.py --port /dev/ttyUSB1 --ocd localhost:6666 \
@@ -52,8 +55,9 @@ python3 fpga/scripts/sophialake/link_sweep.py --port /dev/ttyUSB1 --ocd localhos
 
 The script leaves the chosen settings in the PHY and writes them to
 `link_sweep.json`. Reprogramming the FPGA clears them: write them again with
-`--apply link_sweep.json`, or set the reported phase in
-`PuffinLinkRegsParams(phaseSteps)` and rebuild. A failing phase can take a
+`--apply link_sweep.json`, or set the reported
+settings in `PuffinLinkRegsParams` and rebuild. The sweep does not check chip
+writes, so test those in bulk first. A failing phase can take a
 few seconds per trial, so a full sweep at 175 MHz takes about 10 minutes.
 
 ## Building
@@ -71,7 +75,7 @@ To check a build:
 
 ```bash
 B=<build-folder>/*/obj
-grep -m1 -A6 "Design Timing Summary" $B/report/timing.txt | tail -1   # all slack values positive
+grep -m1 -A6 "Design Timing Summary" $B/report/timing.txt | tail -1   # slacks; Link175SPI misses hold by 0.069 ns on the status LED counter reset
 grep ser_tl_clock $B/report/clocks.txt                                # 20 ns = 50 MHz, 100 ns = 10 MHz
 grep -E "PULLDOWN|PULLUP" $B/report/io.txt                            # pull settings per pin
 ```
