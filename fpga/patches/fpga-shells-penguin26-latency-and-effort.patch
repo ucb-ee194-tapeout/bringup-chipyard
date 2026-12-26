@@ -1,0 +1,138 @@
+diff --git a/src/main/scala/shell/xilinx/SophiaLakeDDRShell.scala b/src/main/scala/shell/xilinx/SophiaLakeDDRShell.scala
+index 6a2ba1f..4a2b200 100644
+--- a/src/main/scala/shell/xilinx/SophiaLakeDDRShell.scala
++++ b/src/main/scala/shell/xilinx/SophiaLakeDDRShell.scala
+@@ -22,6 +22,20 @@ case class XilinxSophiaLakeMIGParams(
+   address : Seq[AddressSet]
+ )
+ 
++/** Latency options for the TileLink -> AXI4 -> MIG path (both off by default: existing builds unchanged).
++  * streamReads: no AXI4Deinterleaver. It store-and-forwards every read burst (4 MIG beats = 48 ns for
++  * 32 B, 96 ns for 64 B at the 83.33 MHz UI clock) even though this MIG never interleaves read data:
++  * the IP is configured with Ordering = Strict, so read data returns in command order, one whole burst
++  * at a time. The MIG port then declares interleavedId = Some(0), which TLToAXI4 requires.
++  * noTLBuffer: no TLBuffer in front of TLToAXI4 (one bus cycle each way).
++  * crossingSync: synchronizer depth of the AXI4 async crossing between the bus and the MIG UI clock
++  * (rocket-chip default 3). 2 removes one destination-clock cycle from each direction (one UI cycle
++  * = 12 ns on requests, one bus cycle on responses); 2 flops are the usual minimum for an async
++  * crossing at these clock rates (MTBF far beyond the board's life at 125 / 83.3 MHz). */
++case class SophiaLakeMIGLatencyParams(streamReads: Boolean = false, noTLBuffer: Boolean = false,
++  crossingSync: Int = 3)
++case object SophiaLakeMIGLatencyKey extends Field[SophiaLakeMIGLatencyParams](SophiaLakeMIGLatencyParams())
++
+ class XilinxSophiaLakeMIGPads(depth : BigInt) extends SophiaLakeMIGIODDR(depth) {
+   def this(c : XilinxSophiaLakeMIGParams) {
+     this(AddressRange.fromSets(c.address).head.size)
+@@ -45,7 +59,8 @@ class XilinxSophiaLakeMIGIsland(c : XilinxSophiaLakeMIGParams, val crossing: Clo
+       regionType    = RegionType.UNCACHED,
+       executable    = true,
+       supportsWrite = TransferSizes(1, 64),
+-      supportsRead  = TransferSizes(1, 64))),
++      supportsRead  = TransferSizes(1, 64),
++      interleavedId = if (p(SophiaLakeMIGLatencyKey).streamReads) Some(0) else None)),
+     beatBytes = 8)))
+ 
+   lazy val module = new Impl
+@@ -159,15 +174,25 @@ class XilinxSophiaLakeMIG(c : XilinxSophiaLakeMIGParams, crossing: ClockCrossing
+   val ranges = AddressRange.fromSets(c.address)
+   val depth = ranges.head.size
+ 
+-  val buffer  = LazyModule(new TLBuffer)
++  private val lat = p(SophiaLakeMIGLatencyKey)
++  val buffer  = if (lat.noTLBuffer) None else Some(LazyModule(new TLBuffer))
+   val toaxi4  = LazyModule(new TLToAXI4(adapterName = Some("mem")))
+   val indexer = LazyModule(new AXI4IdIndexer(idBits = 4))
+-  val deint   = LazyModule(new AXI4Deinterleaver(p(CacheBlockBytes)))
++  val deint   = if (lat.streamReads) None else Some(LazyModule(new AXI4Deinterleaver(p(CacheBlockBytes))))
+   val yank    = LazyModule(new AXI4UserYanker)
+-  val island  = LazyModule(new XilinxSophiaLakeMIGIsland(c, crossing))
++  val island  = LazyModule(new XilinxSophiaLakeMIGIsland(c,
++    if (lat.crossingSync == 3) crossing else AsynchronousCrossing(8, lat.crossingSync, lat.crossingSync)))
+ 
+-  val node: TLInwardNode =
+-    island.crossAXI4In(island.node) := yank.node := deint.node := indexer.node := toaxi4.node := buffer.node
++  island.crossAXI4In(island.node) := yank.node
++  deint match {
++    case Some(d) => yank.node := d.node := indexer.node
++    case None    => yank.node := indexer.node
++  }
++  indexer.node := toaxi4.node
++  val node: TLInwardNode = buffer match {
++    case Some(b) => toaxi4.node := b.node; b.node
++    case None    => toaxi4.node
++  }
+ 
+   lazy val module = new Impl
+   class Impl extends LazyModuleImp(this) {
+diff --git a/xilinx/common/tcl/place.tcl b/xilinx/common/tcl/place.tcl
+index ccc862a..16fb616 100644
+--- a/xilinx/common/tcl/place.tcl
++++ b/xilinx/common/tcl/place.tcl
+@@ -1,13 +1,24 @@
+ # See LICENSE for license details.
+ 
+ # Place the current design
+-place_design -directive Explore
++# FPGA_TIMING_EFFORT=high (opt-in): extra timing-driven placement, aggressive physical
++# optimization, and no power_opt_design (its clock gating can cost timing).
++set high_effort [expr {[info exists ::env(FPGA_TIMING_EFFORT)] && $::env(FPGA_TIMING_EFFORT) eq "high"}]
++if {$high_effort} {
++  place_design -directive ExtraTimingOpt
++} else {
++  place_design -directive Explore
++}
+ 
+ # Optimize the current placed netlist
+-phys_opt_design -directive Explore
++if {$high_effort} {
++  phys_opt_design -directive AggressiveExplore
++} else {
++  phys_opt_design -directive Explore
++}
+ 
+ # Optimize dynamic power using intelligent clock gating
+-power_opt_design
++if {!$high_effort} { power_opt_design }
+ 
+ # Checkpoint the current design
+ write_checkpoint -force [file join $wrkdir post_place]
+diff --git a/xilinx/common/tcl/route.tcl b/xilinx/common/tcl/route.tcl
+index 68fc84a..083d674 100644
+--- a/xilinx/common/tcl/route.tcl
++++ b/xilinx/common/tcl/route.tcl
+@@ -4,7 +4,16 @@
+ route_design -directive Explore
+ 
+ # Optimize the current design post routing
+-phys_opt_design -directive Explore
++# FPGA_TIMING_EFFORT=high (opt-in): repeat aggressive post-route physical optimization while
++# setup timing still fails (up to 3 passes).
++if {[info exists ::env(FPGA_TIMING_EFFORT)] && $::env(FPGA_TIMING_EFFORT) eq "high"} {
++  for {set i 0} {$i < 3} {incr i} {
++    if {[get_property SLACK [get_timing_paths -max_paths 1 -setup]] >= 0} { break }
++    phys_opt_design -directive AggressiveExplore
++  }
++} else {
++  phys_opt_design -directive Explore
++}
+ 
+ # Checkpoint the current design
+ write_checkpoint -force [file join $wrkdir post_route]
+diff --git a/xilinx/common/tcl/synth.tcl b/xilinx/common/tcl/synth.tcl
+index f350185..554c152 100644
+--- a/xilinx/common/tcl/synth.tcl
++++ b/xilinx/common/tcl/synth.tcl
+@@ -4,7 +4,12 @@
+ read_ip [glob -directory $ipdir [file join * {*.xci}]]
+ 
+ # Synthesize the design
+-synth_design -top $top -flatten_hierarchy rebuilt
++# FPGA_TIMING_EFFORT=high (opt-in): performance-oriented synthesis.
++if {[info exists ::env(FPGA_TIMING_EFFORT)] && $::env(FPGA_TIMING_EFFORT) eq "high"} {
++  synth_design -top $top -flatten_hierarchy rebuilt -directive PerformanceOptimized
++} else {
++  synth_design -top $top -flatten_hierarchy rebuilt
++}
+ 
+ # Checkpoint the current design
+ write_checkpoint -force [file join $wrkdir post_synth]

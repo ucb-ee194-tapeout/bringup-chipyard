@@ -50,12 +50,21 @@ import chipyard.harness._
 //         PuffinLinkRegsParams.phaseSteps)  0x0D4 rxLat
 //   0x0D8 soft reset (write 0x5EED)
 //   0x0E4 linkInfo (ro): bits 15:0 link clock in 0.1 MHz, 31:16 VCO in MHz
+//   0x0E8 throttle (diagnostic; per 16 link cycles, bits 3:0 = cycles the receive queue does not
+//         drain, bits 7:4 = cycles the transmit side takes no word; 0 = off)
+//   0x0F8 (wo) snapshot the traffic counters; 0x100 + 4 * i (ro) snapshot of counter i, in
+//         PuffinLink.counterNames order (link clock, free-running, cleared by a soft reset)
 //   0x500 + 4 * lane, lane 0..33 (in.bits, in.valid, out.ready): bits 4:0
 //         IDELAY tap (not out.ready), bits 6:5 sample (0 rise n, 1 fall n,
 //         2 fall n - 1)
+//   0x0F0 (ro, latency-histogram builds only: PuffinLinkRegsParams(latHist = true)) layout version:
+//         bits 7:0 = 2 (latency counters present), 15:8 = number of snapshot counters. Reads 0 elsewhere.
+//         The latency counters follow the 25 base counters (PuffinLink.latCounterNames, from 0x164).
 // linkStat: 15:0 current phase step (signed), 16 MMCM locked, 17 phase step in
 //   progress, 18 IDELAYCTRL ready, 19 receive overflow (sticky until a soft
-//   reset), 31 this PHY is present.
+//   reset), 20 bad header (a header-slot phit >= 5: lost framing; sticky),
+//   21 backpressured (the chip offered a beat while ready was low; sticky),
+//   31 this PHY is present.
 // A soft reset resets the FPGA system (buses, serdesser, link datapath) and
 // keeps the settings, the DDR controller and the link MMCM.
 //==========================================================
@@ -66,6 +75,38 @@ object PuffinLink {
   val nRx = nData + 2
   /** Per-lane receive setting: bits 4:0 delay tap, bits 6:5 sample edge. */
   val rxCfgBits = 7
+  /** TileLink channels on the link (testchipip TLSerdesser: A..E); PhitArbiter headers are 0..4. */
+  val nTlChannels = 5
+  /** PhitArbiter header values (TLSerdesser channel order, both directions). */
+  val chA = 4; val chD = 1
+  /** Diagnostic traffic counters, snapshotted together on a write of 0x0F8 and read at 0x100 + 4 * i:
+    * link clock cycles; beats received / sent; cycles a chip beat was refused; flits received on
+    * channel A (chip requests and write data) and D (replies to FPGA-initiated TSI); flits sent on
+    * channel D (read data and acks to the chip) and A (FPGA TSI requests to the chip). A TileLink
+    * record (one data beat of 8 bytes, or a header-only message) is 3 flits. */
+  val counterNames = Seq("cycles", "rxBeats", "txBeats", "bpCycles", "rxFlitsA", "rxFlitsD", "txFlitsD", "txFlitsA") ++
+    // TileLink message decode (testchipip TLChannelCompactor records: 3 flits; flit0 bit 1 = header record).
+    // Chip requests (A, chip -> FPGA): Get / Put (Full or Partial) by size <= 8 B, 16 B, 32 B, 64 B.
+    Seq("get8", "get16", "get32", "get64", "put8", "put16", "put32", "put64") ++
+    // Responses (D, FPGA -> chip): AccessAckData, AccessAck.
+    Seq("ackData", "ack") ++
+    // Requests inside the FPGA (A header received, D header not yet sent): sum over cycles, and cycles
+    // spent at 0, 1, 2, 3, 4 and >= 5 in flight. Sum / requests = mean FPGA-side residency in cycles.
+    Seq("inflightSum", "inflight0", "inflight1", "inflight2", "inflight3", "inflight4", "inflight5p")
+  val nCounters = counterNames.size
+  /** Opt-in latency counters (PuffinLinkRegsParams(latHist = true)), snapshot indices from nCounters (25).
+    * Latency of a chip Get, in link cycles, from its acceptance (the A header record's last flit enters
+    * the receive queue; the decoder's request point) to the D header record's first flit accepted for
+    * sending (first) and to the last flit of its last data record (last). Matched by TileLink source
+    * (256-entry timestamp table). Sums and max wrap/saturate at 32 bits. Histograms: latBucketEdges.
+    * first-beat histograms split by Get size (32 B: Atlas DMA, 64 B: CPU refills); last-beat over all Gets. */
+  val latBucketEdges = Seq(16, 20, 24, 28, 32, 40, 48, 64, 80, 96, 112, 128, 160, 192, 256)
+  val nLatBuckets = latBucketEdges.size + 1
+  val latCounterNames = Seq("latGets", "latFirstSum", "latLastSum", "latFirstMax", "latLastMax") ++
+    (0 until nLatBuckets).map(i => s"latFirst32_$i") ++ (0 until nLatBuckets).map(i => s"latFirst64_$i") ++
+    (0 until nLatBuckets).map(i => s"latLast_$i")
+  def nCountersFor(latHist: Boolean): Int = nCounters + (if (latHist) latCounterNames.size else 0)
+  val latLayoutVersion = 2
 
   /** The serial-TL port: SophiaLakeSerialTL.chipLink with 32-bit phits and
     * flits, and the PHY clock at the link frequency. */
@@ -166,7 +207,7 @@ class MMCME2_ADV(clkinPeriodNs: Double, mult: Double, out0Divide: Int, out1Divid
 /** Settings and status between the registers and the PHY, as a Record with
   * explicit elements (no Chisel plugin). `directed` = true gives the register
   * block's port directions; false gives plain wires for the harness. */
-class PuffinLinkSignals(val directed: Boolean) extends Record {
+class PuffinLinkSignals(val directed: Boolean, val nSnap: Int = PuffinLink.nCounters) extends Record {
   import PuffinLink._
   private def in(w: Int): UInt  = if (directed) Input(UInt(w.W)) else UInt(w.W)
   private def out(w: Int): UInt = if (directed) Output(UInt(w.W)) else UInt(w.W)
@@ -179,15 +220,20 @@ class PuffinLinkSignals(val directed: Boolean) extends Record {
   val rxLat     = out(3)
   val rxCfg     = out(nRx * rxCfgBits)
   val softReq   = out(1)      // request a soft reset of the FPGA system
+  val rxThrottle = out(8)     // diagnostic: 3:0 receive, 7:4 transmit cycles blocked of every 16 (0 = off)
+  val snapToggle = out(1)     // diagnostic: flips on each write of 0x0F8; the PHY then snapshots its counters
+  val snap      = in(32 * nSnap)  // the counter snapshot (link clock), PuffinLink.counterNames (++ latCounterNames) order
   val elements = scala.collection.immutable.SeqMap(
     "hardReset" -> hardReset, "softRst" -> softRst, "linkStat" -> linkStat, "linkInfo" -> linkInfo, "clkInv" -> clkInv,
-    "psTarget" -> psTarget, "rxLat" -> rxLat, "rxCfg" -> rxCfg, "softReq" -> softReq)
-  override def cloneType: this.type = new PuffinLinkSignals(directed).asInstanceOf[this.type]
+    "psTarget" -> psTarget, "rxLat" -> rxLat, "rxCfg" -> rxCfg, "softReq" -> softReq, "rxThrottle" -> rxThrottle,
+    "snapToggle" -> snapToggle, "snap" -> snap)
+  override def cloneType: this.type = new PuffinLinkSignals(directed, nSnap).asInstanceOf[this.type]
 }
 
 /** `phaseSteps`: the forwarded-clock phase after power-on (psTarget reset value,
   * MMCM fine-shift steps), so that the link works without host calibration. */
-case class PuffinLinkRegsParams(base: BigInt = BigInt("200000000", 16), phaseSteps: Int = 0) {
+case class PuffinLinkRegsParams(base: BigInt = BigInt("200000000", 16), phaseSteps: Int = 0,
+    latHist: Boolean = false) {  // latHist: opt-in Get latency counters (see PuffinLink.latCounterNames)
   require(phaseSteps >= -32768 && phaseSteps < 32768)
 }
 case object PuffinLinkRegsKey extends Field[Option[PuffinLinkRegsParams]](None)
@@ -201,7 +247,8 @@ class PuffinLinkRegs(params: PuffinLinkRegsParams, beatBytes: Int)(implicit p: P
 
   lazy val module = new Impl
   class Impl extends LazyModuleImp(this) {
-    val io = IO(new PuffinLinkSignals(directed = true)).suggestName("io")
+    val nSnap = nCountersFor(params.latHist)
+    val io = IO(new PuffinLinkSignals(directed = true, nSnap)).suggestName("io")
     // Settings survive a soft reset: reset by the harness reset only.
     val hardRst  = ResetCatchAndSync(clock, io.hardReset.asBool)
     val clkInv   = withReset(hardRst) { RegInit(false.B) }
@@ -209,6 +256,10 @@ class PuffinLinkRegs(params: PuffinLinkRegsParams, beatBytes: Int)(implicit p: P
     val rxLat    = withReset(hardRst) { RegInit(2.U(3.W)) }
     val rxCfg    = withReset(hardRst) { Seq.fill(nRx)(RegInit(0.U(rxCfgBits.W))) }
     val softReq  = RegInit(false.B)
+    val rxThrottle = withReset(hardRst) { RegInit(0.U(8.W)) }
+    io.rxThrottle := rxThrottle
+    val snapToggle = RegInit(false.B)
+    io.snapToggle := snapToggle
     io.clkInv   := clkInv
     io.psTarget := psTarget
     io.rxLat    := rxLat
@@ -226,7 +277,14 @@ class PuffinLinkRegs(params: PuffinLinkRegsParams, beatBytes: Int)(implicit p: P
       0x0D8 -> Seq(RegField.w(32, RegWriteFn((v: Bool, d: UInt) => {
         when (v && d === 0x5EED.U) { softReq := true.B }
         true.B }))),
-      0x0E4 -> Seq(ro(io.linkInfo))) ++
+      0x0E4 -> Seq(ro(io.linkInfo)),
+      0x0E8 -> Seq(rw(rxThrottle)),
+      // Any write: snapshot the PHY counters (they are readable about 20 ns later).
+      0x0F8 -> Seq(RegField.w(32, RegWriteFn((v: Bool, d: UInt) => {
+        when (v) { snapToggle := !snapToggle }
+        true.B })))) ++
+      (if (params.latHist) Seq(0x0F0 -> Seq(ro((latLayoutVersion | (nSnap << 8)).U(32.W)))) else Nil) ++
+      (0 until nSnap).map(i => (0x100 + 4 * i) -> Seq(ro(io.snap(32 * i + 31, 32 * i)))) ++
       (0 until nRx).map(i => (0x500 + 4 * i) -> Seq(rw(rxCfg(i))))): _*)
   }
 }
@@ -245,12 +303,12 @@ case object PuffinLinkRegsInjector extends SubsystemInjector((p, baseSubsystem) 
     val regs = pbus { LazyModule(new PuffinLinkRegs(params, pbus.beatBytes)) }
     pbus.coupleTo("serial-tl-link-regs") { regs.regNode := TLFragmenter(pbus.beatBytes, pbus.blockBytes) := _ }
     val innerIO = pbus { InModuleBody {
-      val io = IO(new PuffinLinkSignals(directed = true)).suggestName("serial_tl_link")
+      val io = IO(new PuffinLinkSignals(directed = true, PuffinLink.nCountersFor(params.latHist))).suggestName("serial_tl_link")
       regs.module.io <> io
       io
     } }
     regs.outerIO = Some(InModuleBody {
-      val io = IO(new PuffinLinkSignals(directed = true)).suggestName("serial_tl_link")
+      val io = IO(new PuffinLinkSignals(directed = true, PuffinLink.nCountersFor(params.latHist))).suggestName("serial_tl_link")
       innerIO.getWrappedValue <> io
       io
     })
@@ -281,7 +339,8 @@ object PuffinLinkTap {
   private val taps = mutable.HashMap[(HasHarnessInstantiators, Int), PuffinLinkSignals]()
   def apply(th: HasHarnessInstantiators, chipId: Int): PuffinLinkSignals =
     taps.getOrElseUpdate((th, chipId), {
-      val w = Wire(new PuffinLinkSignals(directed = false)).suggestName(s"serial_tl_link_tap_$chipId")
+      val latHist = th.p(PuffinLinkRegsKey).exists(_.latHist)
+      val w = Wire(new PuffinLinkSignals(directed = false, PuffinLink.nCountersFor(latHist))).suggestName(s"serial_tl_link_tap_$chipId")
       w.hardReset := th.referenceReset.asBool
       w.softRst := false.B
       w.linkStat := 0.U
@@ -291,6 +350,9 @@ object PuffinLinkTap {
       w.rxLat := 0.U
       w.rxCfg := 0.U
       w.softReq := false.B
+      w.rxThrottle := 0.U
+      w.snapToggle := 0.U
+      w.snap := 0.U
       w
     })
 }
@@ -302,6 +364,9 @@ class WithPuffinLinkRegsHarness extends HarnessBinder({
     port.io.softRst   := tap.softRst
     port.io.linkStat  := tap.linkStat
     port.io.linkInfo  := tap.linkInfo
+    port.io.snap      := tap.snap
+    tap.rxThrottle := port.io.rxThrottle
+    tap.snapToggle := port.io.snapToggle
     tap.clkInv   := port.io.clkInv
     tap.psTarget := port.io.psTarget
     tap.rxLat    := port.io.rxLat
@@ -349,12 +414,15 @@ class WithPuffinLinkSoftReset(delayLog2: Int = 16, holdLog2: Int = 12) extends H
   * other frequency must be a link clock that the PHY binder provided. */
 class PuffinLinkClockInstantiator extends HarnessClockInstantiator {
   def instantiateHarnessClocks(refClock: Clock, refClockFreqMHz: Double): Unit = {
+    // Compare to 1 kHz: the bus frequency goes through a truncated Hz value in the DTS, so a
+    // 1000/7 MHz bus reads back as 142.857142 MHz here and 142.857142857... in the clock map.
+    def same(a: Double, b: Double) = math.abs(a - b) < 1e-3
     for ((name, (freqHz, clock)) <- clockMap) {
       val freqMHz = freqHz / 1e6
       PuffinLink.clock(freqMHz) match {
-        case Some(c) if freqMHz != refClockFreqMHz => clock := c
+        case Some(c) if !same(freqMHz, refClockFreqMHz) => clock := c
         case _ =>
-          require(freqMHz == refClockFreqMHz,
+          require(same(freqMHz, refClockFreqMHz),
             s"clock $name needs $freqMHz MHz; only the link clock may differ from the $refClockFreqMHz MHz reference")
           clock := refClock
       }
@@ -381,13 +449,31 @@ class WithPuffinLinkPhy(
   rxDepth: Int = 16,
   ioStandard: String = "LVCMOS18",
   vcoMaxMHz: Double = 1200,
-  idelayRefsMHz: Seq[Double] = Seq(200.0)
+  idelayRefsMHz: Seq[Double] = Seq(200.0),
+  mmcmFromBoardClock: Boolean = false
 ) extends HarnessBinder({
   case (th: HasHarnessInstantiators, port: SerialTLPort, chipId: Int) => {
     import PuffinLink._
     val ath  = SophiaLakePins.harness(th)
     val tap  = PuffinLinkTap(th, chipId)
-    val plan = MmcmPlan(th.referenceClockFreqMHz, clockMHz, vcoMaxMHz, idelayRefsMHz)
+    // mmcmFromBoardClock: clock the MMCM from the 50 MHz board oscillator instead of the bus
+    // (reference) clock, so the link plan does not depend on the bus frequency (e.g. a 142.857 MHz
+    // bus cannot make 200 MHz on the 1/8 multiplier grid). The link logic crosses to the bus
+    // through the serial-TL PHY's async queues either way.
+    val impl = th.asInstanceOf[SophiaLakeHarness#HarnessLikeImpl]
+    val (mmcmInMHz, mmcmIn) =
+      if (mmcmFromBoardClock) (ath.boardClockFreqMHz, impl.boardClock)
+      else (th.referenceClockFreqMHz, th.referenceClock)
+    val plan = MmcmPlan(mmcmInMHz, clockMHz, vcoMaxMHz, idelayRefsMHz)
+    // A fast-bus design may also run its front and periphery buses at the board oscillator
+    // frequency (SophiaLakePenguin26FastBusConfig); offer that clock to the clock instantiator.
+    if (mmcmFromBoardClock) {
+      provideClock(ath.boardClockFreqMHz, impl.boardClock)
+      // The board clock (sys_clock) now clocks logic directly (the 50 MHz front/periphery buses),
+      // but the shell puts it in no clock group, so Vivado would time its async crossings to the
+      // bus, DDR and SPI-TSI clocks as synchronous paths. They all go through AsyncQueues.
+      addXdc("set_clock_groups -asynchronous -group [get_clocks sys_clock]")
+    }
     require(clockMHz != th.referenceClockFreqMHz, "the link clock must differ from the reference")
     require(rxDepth >= 12)
     port.io match {
@@ -395,9 +481,9 @@ class WithPuffinLinkPhy(
         require(io.phitWidth == nData)
         val hardRst = tap.hardReset.asBool
 
-        val mmcm = Module(new MMCME2_ADV(1000.0 / th.referenceClockFreqMHz, plan.mult,
+        val mmcm = Module(new MMCME2_ADV(1000.0 / mmcmInMHz, plan.mult,
           plan.linkDivide, plan.refDivide, plan.linkDivide)).suggestName("stl_link_mmcm")
-        mmcm.CLKIN1   := th.referenceClock
+        mmcm.CLKIN1   := mmcmIn
         mmcm.CLKIN2   := false.B
         mmcm.CLKINSEL := true.B
         mmcm.RST      := hardRst
@@ -486,10 +572,22 @@ class WithPuffinLinkPhy(
           // IDDR sample (the host's edge choice) for the status.
           val readyIn = iddr(outReady, Some("stl_ready_iddr"))
 
+          // Diagnostic throttle (0x0E8): in each 16-cycle window, block the receive queue's drain
+          // for bits 3:0 cycles (it fills and in.ready toggles: forced backpressure at any bus clock)
+          // and the transmit enqueue for bits 7:4 cycles (FPGA -> chip bandwidth (16 - n) / 16).
+          val thr = RegNext(RegNext(tap.rxThrottle))  // quasi-static setting from the register domain
+          // rxOpen / txOpen are registers (the compare is done a cycle ahead on the next count), so
+          // only one flop gates each ready: the gating adds no logic to the 5 ns PHY paths.
+          val thrCnt = RegInit(0.U(4.W))
+          val thrCntNext = thrCnt + 1.U
+          thrCnt := thrCntNext
+          val rxOpen = RegNext(thrCntNext >= thr(3, 0), true.B)
+          val txOpen = RegNext(thrCntNext >= thr(7, 4), true.B)
+
           val tx = Module(new PuffinLinkTx(nData)).suggestName("stl_tx")
-          tx.enqValid := io.out.valid
+          tx.enqValid := io.out.valid && txOpen
           tx.enqBits  := io.out.bits.phit
-          io.out.ready := tx.enqReady
+          io.out.ready := tx.enqReady && txOpen
           tx.outReady := outReady
 
           // Receive queue; in.ready drops when fewer than 10 entries are free. It is
@@ -535,12 +633,126 @@ class WithPuffinLinkPhy(
           rxq.io.enq.bits.phit := VecInit(rx.take(nData)).asUInt
           val overflow = RegInit(false.B)
           when (fire && !rxq.io.enq.ready) { overflow := true.B }
-          io.in.valid := rxq.io.deq.valid
+          io.in.valid := rxq.io.deq.valid && rxOpen
           io.in.bits  := rxq.io.deq.bits
-          rxq.io.deq.ready := io.in.ready
+          rxq.io.deq.ready := io.in.ready && rxOpen
 
-          tap.linkStat := Cat(1.U(1.W), 0.U(11.W), overflow, idelayCtrl.io.RDY, psBusy, mmcm.LOCKED,
-            psCurrent.asUInt)
+          // Diagnostics (sticky until a soft reset). The chip's PhitArbiter sends a header phit
+          // (the channel number, zero-extended) before each flit; flits are one phit wide, so
+          // accepted beats alternate header, data. A dropped, duplicated or bit-flipped beat
+          // puts a data word in a header slot: badHeader. backpressured: the chip offered a
+          // beat while the paired ready was low (the receive queue pushed back at least once).
+          val hdrSlot = RegInit(true.B)
+          when (fire) { hdrSlot := !hdrSlot }
+          val badHeader = RegInit(false.B)
+          when (fire && hdrSlot && rxq.io.enq.bits.phit >= nTlChannels.U) { badHeader := true.B }
+          val backpressured = RegInit(false.B)
+          when (beatValid && !readyHist(tap.rxLat)) { backpressured := true.B }
+
+          // Traffic counters (profiling; read over the register port while the chip runs):
+          // beats received from the chip, beats accepted for sending to the chip, and cycles the
+          // chip offered a beat that the FPGA refused.
+          // Per-channel flit counts decode the alternating header/data stream in each direction.
+          val txFire = io.out.valid && io.out.ready
+          val txHdrSlot = RegInit(true.B)
+          when (txFire) { txHdrSlot := !txHdrSlot }
+          val rxCh = RegInit(0.U(3.W)); when (fire && hdrSlot) { rxCh := rxq.io.enq.bits.phit(2, 0) }
+          val txCh = RegInit(0.U(3.W)); when (txFire && txHdrSlot) { txCh := io.out.bits.phit(2, 0) }
+          val rxData = fire && !hdrSlot
+          val txData = txFire && !txHdrSlot
+          val incs = Seq(true.B, fire, txFire, beatValid && !readyHist(tap.rxLat),
+            rxData && rxCh === chA.U, rxData && rxCh === chD.U, txData && txCh === chD.U, txData && txCh === chA.U)
+
+          // Message decode, one cycle behind (registered inputs). Each channel's data phits form 3-flit
+          // records; a per-channel flit index finds record starts (reset with the link).
+          val rxAv = RegNext(rxData && rxCh === chA.U, false.B); val rxPh = RegNext(rxq.io.enq.bits.phit)
+          val txDv = RegNext(txData && txCh === chD.U, false.B); val txPh = RegNext(io.out.bits.phit)
+          val rxAIdx = RegInit(0.U(2.W)); val rxAHead = RegInit(false.B)
+          when (rxAv) {
+            rxAIdx := Mux(rxAIdx === 2.U, 0.U, rxAIdx + 1.U)
+            when (rxAIdx === 0.U) { rxAHead := rxPh(1) }
+          }
+          val txDIdx = RegInit(0.U(2.W))
+          when (txDv) { txDIdx := Mux(txDIdx === 2.U, 0.U, txDIdx + 1.U) }
+          // A header: flit2 [23:21] opcode (Get 4, PutFull 0, PutPartial 1), [17:10] size (log2 bytes).
+          val aHdr  = rxAv && rxAIdx === 2.U && rxAHead
+          val aOp   = rxPh(23, 21); val aSize = rxPh(17, 10)
+          val isGet = aHdr && aOp === 4.U
+          val isPut = aHdr && (aOp === 0.U || aOp === 1.U)
+          def sz(m: Bool, lo: Int, hi: Int) = m && aSize >= lo.U && aSize <= hi.U
+          // D header: flit0 [1] head, [31:29] opcode (AccessAckData 1, AccessAck 0), [26:19] size.
+          val dHdr  = txDv && txDIdx === 0.U && txPh(1)
+          val dOp   = txPh(31, 29)
+          val reqIn = aHdr && (aOp === 4.U || aOp === 0.U || aOp === 1.U)
+          val rspOut = dHdr && (dOp === 0.U || dOp === 1.U)
+          val inflight = RegInit(0.U(8.W))
+          inflight := inflight + reqIn.asUInt - rspOut.asUInt
+          val decIncs = Seq(sz(isGet, 0, 3), sz(isGet, 4, 4), sz(isGet, 5, 5), sz(isGet, 6, 15),
+            sz(isPut, 0, 3), sz(isPut, 4, 4), sz(isPut, 5, 5), sz(isPut, 6, 15),
+            dHdr && dOp === 1.U, dHdr && dOp === 0.U)
+          val occIncs = Seq(0, 1, 2, 3, 4).map(k => inflight === k.U) :+ (inflight >= 5.U)
+
+          // Increments are registered first so the counters stay off the PHY's timing paths.
+          val amounts: Seq[UInt] = (incs ++ decIncs).map(i => RegNext(i, false.B).asUInt) ++
+            Seq(RegNext(inflight, 0.U)) ++ occIncs.map(i => RegNext(i, false.B).asUInt)
+          require(amounts.size == nCounters)
+          val baseCounters = amounts.map { a => val c = RegInit(0.U(32.W)); c := c + a; c }
+
+          // Opt-in Get latency counters (PuffinLinkRegsParams(latHist = true)). Inputs are the decoder's
+          // registered flits; every stage below is registered (table read -> latency -> bucket -> count).
+          val latHist = th.p(PuffinLinkRegsKey).exists(_.latHist)
+          val latCounters: Seq[UInt] = if (!latHist) Nil else {
+            val now = RegInit(0.U(16.W)); now := now + 1.U
+            // A header flit2: [9:2] source. Gets only.
+            val aSrc = rxPh(9, 2)
+            val tsTab = Mem(256, UInt(17.W))  // {valid Get, timestamp}
+            when (isGet) { tsTab(aSrc) := Cat(1.U(1.W), now) }
+            // D header flit0: [18:11] source, [26:19] size, [31:29] opcode (AccessAckData 1).
+            val dSrc = txPh(18, 11); val dSize = txPh(26, 19)
+            val ent = tsTab(dSrc)
+            val dStart = dHdr && dOp === 1.U && ent(16)
+            // message length in flits: header record + max(1, 2^size / 8) data records, 3 flits each
+            val nData = Mux(dSize <= 3.U, 1.U, (1.U << (dSize.min(6.U) - 3.U)(2, 0)))
+            val flitsLeft = RegInit(0.U(5.W)); val msgTs = Reg(UInt(16.W)); val msgOn = RegInit(false.B)
+            val lastV = WireDefault(false.B)
+            when (txDv) {
+              when (dHdr) { flitsLeft := (nData * 3.U) + 2.U; msgTs := ent(15, 0); msgOn := dStart }
+              .elsewhen (flitsLeft =/= 0.U) {
+                flitsLeft := flitsLeft - 1.U
+                when (flitsLeft === 1.U) { lastV := msgOn; msgOn := false.B }
+              }
+            }
+            // stage 1: latencies
+            val fV = RegNext(dStart, false.B); val fLat = RegNext(now - ent(15, 0))
+            val f32 = RegNext(dSize === 5.U); val f64 = RegNext(dSize === 6.U)
+            val lV = RegNext(lastV, false.B); val lLat = RegNext(now - msgTs)
+            // stage 2: buckets (one-hot from a thermometer of the edges)
+            def oneHot(l: UInt): UInt = {
+              val t = latBucketEdges.map(e => l >= e.U)           // t(i): l >= edge i
+              val ge = true.B +: t; val lt = t.map(!_) :+ true.B   // bucket i: l >= edge(i-1) and l < edge(i)
+              VecInit((0 until nLatBuckets).map(i => ge(i) && lt(i))).asUInt
+            }
+            val fV2 = RegNext(fV, false.B); val fOH = RegNext(oneHot(fLat)); val fL2 = RegNext(fLat)
+            val f32b = RegNext(f32); val f64b = RegNext(f64)
+            val lV2 = RegNext(lV, false.B); val lOH = RegNext(oneHot(lLat)); val lL2 = RegNext(lLat)
+            def cnt(inc: Bool): UInt = { val c = RegInit(0.U(32.W)); when (inc) { c := c + 1.U }; c }
+            def acc(v: Bool, x: UInt): UInt = { val c = RegInit(0.U(32.W)); when (v) { c := c + x }; c }
+            def mx(v: Bool, x: UInt): UInt = { val c = RegInit(0.U(32.W)); when (v && x > c) { c := x }; c }
+            Seq(cnt(fV2), acc(fV2, fL2), acc(lV2, lL2), mx(fV2, fL2), mx(lV2, lL2)) ++
+              (0 until nLatBuckets).map(i => cnt(fV2 && f32b && fOH(i))) ++
+              (0 until nLatBuckets).map(i => cnt(fV2 && f64b && fOH(i))) ++
+              (0 until nLatBuckets).map(i => cnt(lV2 && lOH(i)))
+          }
+          require(latCounters.size == (if (latHist) latCounterNames.size else 0))
+          val counters = baseCounters ++ latCounters
+          // Snapshot on each flip of the register-domain toggle (synchronized; quasi-static result).
+          val snapSync = SynchronizerShiftReg(tap.snapToggle.asBool, 3)
+          val snapTake = snapSync =/= RegNext(snapSync, false.B)
+          val snapRegs = counters.map(c => RegEnable(c, 0.U(32.W), snapTake))
+          tap.snap := Cat(snapRegs.reverse)
+
+          tap.linkStat := Cat(1.U(1.W), 0.U(9.W), backpressured, badHeader, overflow, idelayCtrl.io.RDY,
+            psBusy, mmcm.LOCKED, psCurrent.asUInt)
           tap.linkInfo := Cat(math.round(plan.vcoMHz).U(16.W), math.round(clockMHz * 10).U(16.W))
         }
 
@@ -565,7 +777,14 @@ class WithPuffinLinkPhy(
         addXdc(s"set_clock_groups -asynchronous -group [get_clocks -of_objects ${mmcmPin("CLKOUT0")}]")
         // Link logic and bus clocks meet only in async queues and quasi-static settings.
         addXdc(s"set_clock_groups -asynchronous -group $linkClk -group [get_clocks -of_objects ${mmcmPin("CLKIN1")}]")
-        println(f"Puffin link PHY: $clockMHz MHz from ${th.referenceClockFreqMHz} MHz, VCO ${plan.vcoMHz}%.1f MHz, " +
+        // With the MMCM on the board clock, CLKIN1 is no longer the bus clock, so declare the link
+        // clock async to the bus (harness PLL) clock too. Without this Vivado timed the serial-TL
+        // PHY's link<->bus async queues as synchronous: false setup/hold failures (-1.8/-0.5 ns at
+        // an 111 MHz bus) wherever the bus is not an integer fraction of 200 MHz.
+        if (mmcmFromBoardClock)
+          addXdc(s"set_clock_groups -asynchronous -group $linkClk -group " +
+            "[get_clocks -of_objects [get_pins -hier -filter {NAME =~ *harnessSysPLLNode/clk_out1}]]")
+        println(f"Puffin link PHY: $clockMHz MHz from ${mmcmInMHz} MHz, VCO ${plan.vcoMHz}%.1f MHz, " +
           f"phase step ${plan.stepPs}%.2f ps (${plan.linkDivide * 56} per period), IDELAY reference ${plan.refOutMHz}%.2f MHz")
     }
   }
@@ -673,20 +892,20 @@ class SophiaLakePenguin26Link175SPIConfig extends Config(
   * ~200 MHz IDELAYCTRL reference (200 MHz: VCO 1200). The power-on PHY settings are phaseSteps
   * here and rx_lat 2, which do not work on penguin26: apply the settings below after programming. */
 class SophiaLakePenguin26LinkConfig(linkMHz: Int, phaseSteps: Int = 0, vcoMaxMHz: Double = 1200,
-    idelayRefsMHz: Seq[Double] = Seq(200.0)) extends Config(
+    idelayRefsMHz: Seq[Double] = Seq(200.0), busMHz: Double = 50) extends Config(
   new WithPuffinLinkSoftReset ++
   new WithPuffinLinkRegsHarness ++
   new WithPuffinLinkPhy(clockMHz = linkMHz, chipPins = SophiaLakePins.fa26ChipLink,
-    vcoMaxMHz = vcoMaxMHz, idelayRefsMHz = idelayRefsMHz) ++
+    vcoMaxMHz = vcoMaxMHz, idelayRefsMHz = idelayRefsMHz, mmcmFromBoardClock = busMHz != 50) ++
   new WithPuffinLinkRegsPunchthrough ++
   new WithPuffinLinkRegs(PuffinLinkRegsParams(phaseSteps = phaseSteps)) ++
   new WithSerialTL(Seq(PuffinLink.serialTL(linkMHz))) ++
   new WithPuffinLinkClockInstantiator ++
-  new SophiaLakeConfig(freqMHz = 50))
+  new SophiaLakeConfig(freqMHz = busMHz))
 
 /** Penguin26 serial-TL at 200 MHz. Verified on silicon (2026-12-22, SophiaLake C1 + Puffin): a
   * link_sweep.py phase sweep plus a 120 s bulk write/read soak of 16 MiB of FPGA DDR from the chip
-  * (about 5 GB each way, 0 errors).
+  * (about 5 GB written plus read back in total, 41-42 MB/s combined, 0 errors).
   *
   * The chip core must run at 200 MHz or 500 MHz. The PHY settings differ between the two, and the
   * bitstream does not power up with either, so apply them after programming the FPGA
@@ -696,12 +915,18 @@ class SophiaLakePenguin26LinkConfig(linkMHz: Int, phaseSteps: Int = 0, vcoMaxMHz
   *     {"phase": 153, "rx_edge": 0, "rx_tap": 16, "clk_inv": 0, "rx_lat": 4}   (rx rise n, tap 16)
   *
   *   chip VCORE 1.0 V, core clock 500 MHz:
-  *     {"phase": 149, "rx_edge": 1, "rx_tap": 0, "clk_inv": 0, "rx_lat": 4}    (rx fall n, tap 0)
+  *     {"phase": 149, "rx_edge": 1, "rx_tap": 0, "clk_inv": 0, "rx_lat": 3}    (rx fall n, tap 0)
   *
-  * rx_lat must be 4: 3 and 5 hang under bulk traffic at the 200 MHz core point (at 500 MHz, 3 also
-  * passes; 5 hangs). link_sweep.py only does single SBA reads, which never make the FPGA refuse a
-  * chip word, so it passes at any rx_lat and cannot find this. Check a new setting with bulk
-  * traffic. (175 MHz needs rx_lat 3.) With the core at 500 MHz, run link_sweep.py with
+  * rx_lat only matters while the FPGA's receive queue pushes back (in.ready low), and then it must
+  * match the chip exactly, or each ready transition drops or duplicates a word and the framing is
+  * lost (linkStat bit 20 on diag builds). At 1.0 V / 500 MHz the correct value is 3: with forced
+  * backpressure (0x0E8 throttle) on a bus-100 build, TinyLlama passes at 3 and hangs at 4 (bad
+  * header) and 5; on bus-50 and bus-83.3 builds it passes at 3 and hangs at 4 and 5. CPU-only soaks
+  * (stl-memtest, memlat) rarely fill the queue and pass at 3, 4 and 5; a bus-100 build never pushes
+  * back during TinyLlama, so 4 also passes there. Select rx_lat with backpressure: Atlas DMA
+  * traffic, or a throttled diag build. (At the 0.85 V / 200 MHz point above, 4 was chosen from
+  * soaks only and is unverified under backpressure. 175 MHz needs rx_lat 3.) link_sweep.py only
+  * does single SBA reads and passes at any rx_lat. With the core at 500 MHz, run link_sweep.py with
   * --reset-tcl reset-halt: srst-haltreq leaves openocd's hart state unknown there.
   * 250 MHz has a 2-point phase window and 300 MHz does not meet FPGA timing. See
   * SophiaLakePenguin26Link225Config for the highest link clock verified so far. */
@@ -710,7 +935,7 @@ class SophiaLakePenguin26Link200Config extends SophiaLakePenguin26LinkConfig(200
 /** Penguin26 serial-TL at 225 MHz: the highest link clock verified so far (2026-12-23, SophiaLake
   * C1 + Puffin, chip VCORE 1.0 V / core clock 500 MHz). Passed a link_sweep.py phase sweep (34 of
   * 56 points, 2.7 of 4.44 ns) and a 120 s bulk write/read soak of 16 MiB of FPGA DDR from the chip
-  * (about 5 GB each way, 0 errors).
+  * (about 5 GB written plus read back in total, 41-42 MB/s combined, 0 errors).
   *
   * 225 MHz is not reachable with a ~200 MHz IDELAYCTRL reference, so it uses the 300 MHz one
   * (DS181 Table 25 allows 200/300 MHz, and 400 MHz on -2/-3): VCO 900 MHz, link /4, reference /3.
@@ -719,7 +944,153 @@ class SophiaLakePenguin26Link200Config extends SophiaLakePenguin26LinkConfig(200
   * PHY settings to apply after programming, chip at 1.0 V / 500 MHz:
   *   {"phase": 97, "rx_edge": 0, "rx_tap": 20, "clk_inv": 0, "rx_lat": 4}   (rx rise n, tap 20)
   * rx_lat 5 also passes, 3 hangs under bulk traffic. 230 MHz has a 60% single-read phase window but
-  * hangs under bulk traffic at every phase and rx_lat tried, so the limit lies between 225 and 230. */
+  * hangs under bulk traffic at every phase and rx_lat tried, so the limit lies between 225 and 230.
+  *
+  * NOT RECOMMENDED (follow-up, Dec 2026) — kept for reference only:
+  *  1. It fails under load. Nicolas saw the 225 MHz link fail under load with the FPGA bus at 100 MHz.
+  *     The soak above ran with a 50 MHz FPGA bus and never back-pressured the 16-entry receive queue,
+  *     which is the only condition under which rx_lat matters (each received beat is paired with
+  *     readyHist(rxLat)). The same trap exists at 200 MHz: rx_lat 4 looked fine there until the queue
+  *     was forced to push back (throttle register 0x0E8), then it corrupted the serial framing (sticky
+  *     bad-header bit 20 in linkStat) and rx_lat 5 wedged the FPGA; rx_lat 3 is the correct value at
+  *     200 MHz on every build. At 225 MHz rx_lat 3 hangs, so no setting has been shown safe under load.
+  *  2. It does not improve performance. The chip's memory traffic is latency x concurrency bound, not
+  *     link-bandwidth bound (link ~20 % utilized): a 2-layer TinyLlama run took the same time at 225 MHz
+  *     as at 200 MHz with the same 50 MHz FPGA bus (within 0.5 %).
+  * Use the 200 MHz link with rx_lat 3 (PHY 149/1/0/3) and the faster FPGA-side configs in
+  * FastBusExperiments*.scala / HitPathExperiments.scala instead (see README.md). */
 class SophiaLakePenguin26Link225Config extends SophiaLakePenguin26LinkConfig(225,
   vcoMaxMHz = 1440, idelayRefsMHz = Seq(200.0, 300.0))
 
+
+// Link-frequency experiments, NOT RECOMMENDED (see the note on SophiaLakePenguin26Link225Config: the
+// rx_lat 4 "passes" were never back-pressured, and a faster link doesn't speed up the workload):
+// 210 passed a soak (phase 121, rx rise tap 28, rx_lat 4) but was never tested under backpressure;
+// 230 hangs under bulk traffic; 240/250 untested or failing; 225 with SPI-TSI for fast loads.
+class SophiaLakePenguin26Link210Config extends SophiaLakePenguin26LinkConfig(210)
+class SophiaLakePenguin26Link230Config extends SophiaLakePenguin26LinkConfig(230)
+class SophiaLakePenguin26Link240Config extends SophiaLakePenguin26LinkConfig(240)
+class SophiaLakePenguin26Link250Config extends SophiaLakePenguin26LinkConfig(250)
+class SophiaLakePenguin26Link225SPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26Link225Config)
+
+// FPGA bus clock experiments (uncommitted): 200 MHz link with the FPGA-side bus (and so the path
+// to the DDR controller, whose user side runs at 100 MHz) above the default 50 MHz.
+class SophiaLakePenguin26Link200Bus100Config extends SophiaLakePenguin26LinkConfig(200, busMHz = 100)
+class SophiaLakePenguin26Link200Bus125Config extends SophiaLakePenguin26LinkConfig(200, busMHz = 125)
+class SophiaLakePenguin26Link200Bus100SPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26Link200Bus100Config)
+class SophiaLakePenguin26Link200SPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26Link200Config)
+class SophiaLakePenguin26Link200Bus125SPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26Link200Bus125Config)
+class SophiaLakePenguin26Link200Bus142SPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26LinkConfig(200, busMHz = 1000.0 / 7))
+class SophiaLakePenguin26Link200Bus166SPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26LinkConfig(200, busMHz = 1000.0 / 6))
+
+/** Insert a TLBuffer between the front bus's async crossing and the system-bus crossbar. In the
+  * 100 MHz split-clock build every remaining failing path (87 endpoints, -0.246 ns) ran from the
+  * crossbar arbitration (serial-TL vs front-bus requests) into the front-bus crossing's output
+  * register enable, or from the memory port's D response into the crossing's D-side memory. Same
+  * topology as rocket-chip's HierarchicalBusTopologyParams, plus `inject` on FBUS -> SBUS. */
+class WithBufferedFbusToSbus extends Config((site, here, up) => {
+  case TLNetworkTopologyLocated(InSubsystem) => up(TLNetworkTopologyLocated(InSubsystem)).map {
+    case h: HierarchicalBusTopologyParams =>
+      val drive = h.driveClocksFromSBus
+      new TLBusWrapperTopology(
+        instantiations = List((PBUS, h.pbus), (FBUS, h.fbus), (CBUS, h.cbus)),
+        connections = List(
+          (SBUS, CBUS, TLBusWrapperConnection.crossTo(h.xTypes.sbusToCbusXType, if (drive) Some(true) else None)),
+          (CBUS, PBUS, TLBusWrapperConnection.crossTo(h.xTypes.cbusToPbusXType, if (drive) Some(true) else None)),
+          (FBUS, SBUS, TLBusWrapperConnection(h.xTypes.fbusToSbusXType, if (drive) Some(false) else None,
+            org.chipsalliance.diplomacy.nodes.BIND_QUERY, flipRendering = true)(
+            masterNodeView = { case (w, q) => w.crossOutHelper(h.xTypes.fbusToSbusXType)(q) },
+            inject = { q => TLBuffer()(q) }))))
+    case t => t
+  }
+})
+
+/** A TLBuffer between the system bus and the coherence manager. At a 100 MHz bus the worst path ran
+  * from the head of a crossbar input buffer (serial-TL or fbus) through the sbus crossbar's arbiter and
+  * address decode into the broadcast hub and back as ready: 14-15 logic levels, ~9.7 ns of 10 ns. The
+  * buffer registers that ready (one more bus cycle, ~10 ns, on each memory access).
+  * Note: this closes timing but does NOT improve performance: the extra cycle on every memory access
+  * made a 2-layer TinyLlama run ~2 % slower than without it. The faster builds remove the coherence
+  * hub altogether instead (WithSbusToMbusDirect in FastBusExperiments.scala). */
+class WithBufferedSbusToCoh extends Config((site, here, up) => {
+  case TLNetworkTopologyLocated(InSubsystem) => up(TLNetworkTopologyLocated(InSubsystem)).map {
+    case c: CoherentBusTopologyParams =>
+      new TLBusWrapperTopology(
+        instantiations = c.instantiations,
+        connections = (SBUS, COH, TLBusWrapperConnection(freechips.rocketchip.prci.NoCrossing, Some(true),
+          org.chipsalliance.diplomacy.nodes.BIND_STAR)(inject = { q => TLBuffer()(q) })) +: c.connections.tail)
+    case t => t
+  }
+})
+
+/** Penguin26 link with a fast FPGA bus (sbus/mbus/obus/serial-TL at `busMHz`) while the front bus
+  * (TSI host only: tsi2tl's address logic is the slowest path in the design, -5.4 ns at 100 MHz) and the
+  * periphery bus (link PHY registers) stay at the 50 MHz board clock behind async crossings. TSI
+  * loads are limited by the FTDI SPI/UART far below 50 MHz, so the slow front bus costs nothing. */
+class SophiaLakePenguin26FastBusConfig(linkMHz: Int, busMHz: Double) extends Config(
+  // The chip's requests into FPGA DDR (the serial-TL client) master on the front bus by default;
+  // move them to the system bus so they stay on the fast clock (testchipip also requires the
+  // client and manager buses to share a frequency). Only the TSI host is left on the front bus.
+  new WithSerialTL(Seq(PuffinLink.serialTL(linkMHz).copy(
+    client = Some(SerialTLClientParams(masterWhere = SBUS))))) ++
+  // Two clock groups instead of one "uncore": the fast buses, and the 50 MHz front/periphery buses.
+  new chipyard.clocking.WithClockGroupsCombinedByName(
+    ("uncore", Seq("sbus", "mbus", "cbus", "obus", "implicit", "clock_tap"), Seq("tile")),
+    ("slowio", Seq("pbus", "fbus"), Nil)) ++
+  new WithBufferedFbusToSbus ++
+  new WithBufferedSbusToCoh ++
+  new chipyard.config.WithFrontBusFrequency(50) ++
+  new chipyard.config.WithPeripheryBusFrequency(50) ++
+  new chipyard.config.WithFbusToSbusCrossingType(freechips.rocketchip.prci.AsynchronousCrossing()) ++
+  new chipyard.config.WithCbusToPbusCrossingType(freechips.rocketchip.prci.AsynchronousCrossing()) ++
+  new SophiaLakePenguin26LinkConfig(linkMHz, busMHz = busMHz))
+
+class SophiaLakePenguin26Link200FastBus100SPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26FastBusConfig(200, 100))
+class SophiaLakePenguin26Link200FastBus111SPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26FastBusConfig(200, 1000.0 / 9))
+class SophiaLakePenguin26Link200FastBus80SPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26FastBusConfig(200, 80))
+class SophiaLakePenguin26Link200FastBus83SPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26FastBusConfig(200, 1000.0 / 12))
+class SophiaLakePenguin26Link200FastBus90SPIConfig extends Config(
+  new WithSophiaLakeFTDISPITSI ++
+  new testchipip.tsi.WithSPITSIClient ++
+  new WithNoUARTTSI ++
+  new SophiaLakePenguin26FastBusConfig(200, 1000.0 / 11))

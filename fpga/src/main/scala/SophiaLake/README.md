@@ -76,6 +76,84 @@ grep ser_tl_clock $B/report/clocks.txt                                # 20 ns = 
 grep -E "PULLDOWN|PULLUP" $B/report/io.txt                            # pull settings per pin
 ```
 
+## Penguin26 fast builds (200 MHz link, 125 MHz FPGA bus, read-ahead buffer)
+
+The chip's memory traffic to FPGA DDR is bound by latency x requests in flight (the chip keeps ~2 in
+flight), not by link bandwidth. These builds cut the latency the chip sees, mainly by serving its
+sequential reads from a small read-ahead buffer on the FPGA. Every build below was run on silicon
+(chip 1.0 V / 500 MHz, link 200 MHz) with all programs loaded over SPI-TSI and passed: memlat 7/7, a
+2-layer TinyLlama (all output hashes) including one run under forced link backpressure, the Atlas DMA
+suite 8/8, and for the recommended builds a 5-run alternating repeatability test plus a soak.
+
+### Prerequisite: fpga-shells patch
+
+The MIG latency knobs and the `FPGA_TIMING_EFFORT=high` Vivado flow live in the fpga-shells submodule.
+Apply the patch once (defaults are unchanged; existing configs produce identical RTL):
+
+```bash
+git -C fpga/fpga-shells apply ../patches/fpga-shells-penguin26-latency-and-effort.patch
+```
+
+### Recommended configs
+
+| Config | Use | Notes |
+|---|---|---|
+| `P26H125HitAQCal` + `cdc-harden.xdc` | **demo** | all clock crossings 3-flop; DDR calib-complete synchronized; ~1.78x faster than `SophiaLakePenguin26Link200FastBus100SPIConfig` on TinyLlama |
+| `P26C125HitAQ2Cal` + `cdc-harden.xdc` | performance | as above + 2-flop serial-PHY link<->bus synchronizers (~2 % faster); no numeric MTBF available for the 7a100t |
+| `P26Z125LF16FBSA` | tuning / measurement | same speed class; line cache with runtime registers and counters at 0x2_0000_1000 (enable, read-ahead depth, fill limit) |
+
+Build (from `fpga/`, `FPGA_TIMING_EFFORT=high`; the hardening XDC is appended to the generated
+`extra.shell.xdc`, which the shell's Vivado scripts already read):
+
+```bash
+export FPGA_TIMING_EFFORT=high
+C=P26H125HitAQCal; N=h125hitaqcdc2
+make verilog SUB_PROJECT=sophialake CONFIG=$C generated_src_name=$N
+cat scripts/sophialake/xdc/cdc-harden.xdc >> $N/chipyard.fpga.sophialake.SophiaLakeHarness.$C/chipyard.fpga.sophialake.SophiaLakeHarness.$C.extra.shell.xdc
+make bitstream SUB_PROJECT=sophialake CONFIG=$C generated_src_name=$N
+```
+
+After programming: `phy_apply_spi.py 149 1 0 3` (phase 149, rx fall, tap 0, **rx_lat 3**), then reset
+the chip and load programs over SPI-TSI.
+
+### What each change does (measured on TinyLlama, one change at a time)
+
+| change | where | effect |
+|---|---|---|
+| read-ahead line buffer (16 x 64 B; fetches the rest of the line + 2 lines ahead; writes from chip and SPI invalidate) | `LinePrefetcher.scala` / `LineCacheFast.scala` | −35 % (serves ~96 % of reads) |
+| stream MIG reads (no AXI4Deinterleaver; MIG is Ordering=Strict) | fpga-shells `SophiaLakeMIGLatencyKey` | −131 ns per DDR access |
+| no FPGA coherence hub (the FPGA has no caches) | `WithSbusToMbusDirect` | −26 ns |
+| FPGA bus 100 → 125 MHz | `SophiaLakePenguin26FastBusXConfig(125, ...)` | −58 ns |
+| no serial-TL flit queues | `WithSerialTLFlitBuffer(0)` | −2.3 % |
+| no serial-TL client TLBuffer + no SBUS→MBUS request buffer | `PuffinSerialTL.scala`, `HitPathExperiments.scala` | −3.8 % |
+| 2-flop serial-PHY synchronizers | `PuffinSerialTLOptions(phySync = 2)` | −2.1 % |
+| 2-flop MIG crossing | `WithMIGLatency(crossingSync = 2)` | −0.5 % (not worth the CDC risk) |
+
+Did not help: more or fewer hub trackers, bufferless trackers, larger read-ahead buffers (64/256 lines),
+deeper read-ahead (depth 8 is slower), a CPU victim cache (CPU misses are mostly cold or invalidated by
+writes), reordering responses on the return link (the link is already back-to-back when responses
+compete), bus clocks of 111 or 142.9 MHz, and faster link clocks (see the 225 MHz note in
+`PuffinLink.scala`).
+
+### Diagnostics
+
+`PuffinLink.scala` registers at 0x2_0000_0000 (SPI-TSI readable): linkStat 0x0CC (bit 19 overflow,
+20 bad header, 21 backpressured; sticky), rxLat 0x0D4, soft reset 0x0D8 (write 0x5EED), throttle 0x0E8
+(bits 3:0 block RX drain N/16 cycles, 7:4 block TX), counter snapshot 0x0F8 → counters at 0x100+4i
+(TileLink decoder: Gets/Puts by size, in-flight histogram). With `WithPuffinLinkLatHist` (opt-in), Get
+latency histograms (link cycles; version register 0x0F0) follow at 0x164. **Always test with the throttle
+forcing backpressure**: an rx_lat that is wrong only corrupts framing when the receive queue pushes back.
+
+### CDC notes
+
+`scripts/sophialake/xdc/cdc-harden.xdc` sets ASYNC_REG on every rocket-chip synchronizer bit (without it,
+synthesis packs some synchronizers into SRL shift registers) and bounds the skew of every AsyncQueue's
+Gray pointers. `set_max_delay -datapath_only` would be overridden by the shell's whole-domain
+`set_clock_groups -asynchronous`, so it is not used. `WithDDRCalibSync` (in the `*Cal` configs)
+synchronizes the MIG's init_calib_complete into the bus clock domain; without it that signal crosses
+unsynchronized. PuffinLink's rxCfg/rxLat writes cross unsynchronized: write them only while the link is
+idle (as `phy_apply_spi.py` does right after programming).
+
 ## Bring-up flow
 
 1. Load a clock-programmer bitstream and program the clock chip from the
